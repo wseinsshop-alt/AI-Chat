@@ -547,11 +547,14 @@ def image_content(raw, caption):
 
 def output_parts(message):
     """Normalize text and image fields used by OpenAI-compatible chat panels."""
+    if not isinstance(message, dict):
+        return '', []
     text, images = [], []
     def image(value):
         if isinstance(value, dict):
-            if value.get('b64_json'):
-                images.append('data:image/png;base64,' + value['b64_json'])
+            encoded = value.get('b64_json')
+            if isinstance(encoded, str) and encoded:
+                images.append('data:image/png;base64,' + encoded)
                 return
             value = value.get('image_url', value.get('url', ''))
         if isinstance(value, dict):
@@ -571,7 +574,10 @@ def output_parts(message):
                     text.append(value)
             elif item.get('type') in ('image', 'image_url', 'output_image'):
                 image(item)
-    for item in message.get('images', []) or []:
+    attachments = message.get('images')
+    if isinstance(attachments, (dict, str)):
+        attachments = [attachments]
+    for item in attachments if isinstance(attachments, list) else []:
         image(item)
     return ''.join(text), images
 
