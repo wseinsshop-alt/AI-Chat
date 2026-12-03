@@ -113,16 +113,19 @@ GPU и локальная нейросеть не нужны: генерация
 <a id="install"></a>
 ## Установка и обновление
 
-На сервере:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/wseinsshop-alt/AI-Chat/main/install.sh -o /tmp/ai-chat-install.sh && sudo bash /tmp/ai-chat-install.sh
-```
-
-Из Windows PowerShell, заменив SERVER_IP:
+Если подключаешься из PowerShell, сначала войди на сервер по SSH, заменив `SERVER_IP` на его адрес:
 
 ```powershell
-ssh -t root@SERVER_IP "curl -fsSL https://raw.githubusercontent.com/wseinsshop-alt/AI-Chat/main/install.sh -o /tmp/ai-chat-install.sh && bash /tmp/ai-chat-install.sh"
+ssh -t root@SERVER_IP
+```
+
+В терминале сервера выполни:
+
+```bash
+(tmp=$(mktemp /tmp/ai-chat-install.XXXXXX) || exit 1
+ trap 'rm -f -- "$tmp"' EXIT
+ curl -fsSL --retry 3 'https://raw.githubusercontent.com/wseinsshop-alt/AI-Chat/main/install.sh' -o "$tmp" &&
+   if [ "$(id -u)" -eq 0 ]; then bash "$tmp"; else sudo bash "$tmp"; fi)
 ```
 
 Первый запуск запрашивает только токен Telegram и ID администратора. Обновление сохраняет настройки, ключ, историю и базу, создаёт снимок перед переключением версии и пытается откатиться при ошибке запуска. После обновления отправь **/start**, чтобы получить новую нижнюю клавиатуру.
