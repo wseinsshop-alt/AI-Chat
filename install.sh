@@ -2,6 +2,29 @@
 # AI Chat: install/update on Ubuntu 22.04+ or Debian 12+.
 set -Eeuo pipefail
 umask 077
+
+if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
+  accent=$'\033[1;36m'
+  green=$'\033[1;32m'
+  reset=$'\033[0m'
+else
+  accent='' green='' reset=''
+fi
+
+section() {
+  printf '\n%s── %s ──%s\n' "$accent" "$1" "$reset"
+}
+
+show_result() {
+  printf '\n%s[OK]%s Служба %s запущена и включена в автозагрузку.\n' "$green" "$reset" "$1"
+  printf '  Открой бота в Telegram и отправь /start.\n'
+  printf '  Резервная копия: %s\n' "$2"
+  printf '  Журнал: sudo journalctl -u %s -n 30 --no-pager\n\n' "$1"
+}
+
+section 'AI-Chat · Telegram-бот'
+printf '  %s\n' 'Ubuntu 22.04+ / Debian 12+ · Python 3.10+ · systemd'
+
 if [[ ${EUID} -ne 0 ]]; then echo 'Run with sudo bash install.sh (or as root).' >&2; exit 1; fi
 [[ -d /run/systemd/system ]] || { echo 'A server with systemd is required.' >&2; exit 1; }
 exec 9>/var/lock/ai-chat-install.lock
@@ -52,9 +75,11 @@ rollback() {
 }
 trap rollback ERR
 trap 'rm -rf "$stage"' EXIT
+section '1/5 · Системные зависимости'
 apt-get update -qq
 apt-get install -y -qq python3 python3-venv curl ca-certificates fonts-dejavu-core
 python3 -c 'import sys; assert sys.version_info >= (3,10), "Python 3.10+ required"'
+section '2/5 · Загрузка проекта'
 curl -fLsS --retry 3 "https://codeload.github.com/wseinsshop-alt/AI-Chat/tar.gz/$revision" -o "$stage/source.tar.gz"
 mkdir "$stage/source" "$stage/previous"
 tar -xzf "$stage/source.tar.gz" --strip-components=1 -C "$stage/source"
@@ -70,6 +95,7 @@ for file in main.py README.md config.json requirements.txt install.sh LICENSE; d
   [[ ! -f "$app/$file" ]] || cp -p "$app/$file" "$stage/previous/$file"
 done
 [[ ! -f "$unit" ]] || cp -p "$unit" "$stage/previous/service"
+section '3/5 · Подготовка Python'
 python3 -m venv "$app/.venv"
 "$app/.venv/bin/python" -m pip install --quiet -r "$stage/source/requirements.txt"
 "$app/.venv/bin/python" -c 'import telebot,requests,cryptography,PIL,reportlab,pypdf,docx,openpyxl'
@@ -96,6 +122,7 @@ systemctl is-active --quiet ai-chat.service && was_active=1 || true
 for service in tg-ai-cabinet telegram-ai-cabinet telegram-ai-bot; do
   systemctl is-active --quiet "$service.service" && touch "$stage/$service.active" || true
 done
+section '4/5 · Настройка бота и резервная копия'
 # Prepare credentials in staging so a cancelled setup leaves a running bot untouched.
 if (( configure )) || [[ ! -f "$data/settings.json" ]]; then
   mkdir -p "$stage/setup"
@@ -159,6 +186,7 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 SERVICE
+section '5/5 · Запуск службы'
 systemctl daemon-reload
 systemctl enable ai-chat.service >/dev/null
 systemctl restart ai-chat.service
@@ -169,6 +197,5 @@ for service in tg-ai-cabinet telegram-ai-cabinet telegram-ai-bot; do
   [[ ! -f "$stage/$service.active" ]] || systemctl disable "$service.service" 2>/dev/null || true
 done
 trap - ERR
-echo 'AI Chat installed and running. Send /start in Telegram.'
-echo "Rollback snapshot: $snapshot"
+show_result ai-chat.service "$snapshot"
 exit 0
