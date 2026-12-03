@@ -75,7 +75,10 @@ def telegram_command(text):
     if not value.startswith('/'):
         return '', ''
     parts = value.split(maxsplit=1)
-    return parts[0].split('@',1)[0].casefold(), parts[1] if len(parts)>1 else ''
+    match = re.fullmatch(r'(/[A-Za-z0-9_]{1,32})(?:@[A-Za-z0-9_]+)?', parts[0])
+    if not match:
+        return '', ''
+    return match[1].casefold(), parts[1] if len(parts) > 1 else ''
 
 
 def password_hash(text: str, salt: str) -> str:
@@ -125,10 +128,10 @@ def configuration(setup=False):
     os.chmod(data, 0o700)
     saved = data / 'settings.json'
     settings = json.loads(saved.read_text(encoding='utf-8')) if saved.exists() else {}
-    cfg['telegram_token'] = os.environ.get('AI_CHAT_TOKEN') or cfg.get('telegram_token') or settings.get('telegram_token', '')
+    cfg['telegram_token'] = os.environ.get('AI_CHAT_TOKEN') or settings.get('telegram_token') or cfg.get('telegram_token', '')
     admin_env = os.environ.get('AI_CHAT_ADMIN_IDS')
     cfg['admin_ids'] = ([int(x.strip()) for x in admin_env.split(',') if x.strip()] if admin_env
-                        else cfg.get('admin_ids') or settings.get('admin_ids', []))
+                        else settings.get('admin_ids') or cfg.get('admin_ids', []))
     if setup or not cfg['telegram_token'] or not cfg['admin_ids']:
         if not os.isatty(0):
             raise ValueError('Сначала выполни python main.py --setup или задай AI_CHAT_TOKEN и AI_CHAT_ADMIN_IDS.')
@@ -530,6 +533,18 @@ def bounded_response(response, limit, cancel=None):
         if len(result) > limit:
             raise ValueError('Ответ сервера превышает лимит размера.')
     return bytes(result)
+
+
+def provider_token_count(usage, *keys):
+    if not isinstance(usage, dict):
+        return None
+    for key in keys:
+        count = usage.get(key)
+        if isinstance(count, str) and re.fullmatch(r'[0-9]{1,19}', count.strip()):
+            count = int(count)
+        if type(count) is int and 0 <= count < 2**63:
+            return count
+    return None
 
 
 def image_content(raw, caption):
@@ -1818,24 +1833,25 @@ class AIChat:
             request_started = False
             raise
         finally:
-            if response is not None:
-                response.close()
-                response._ai_session.close()
-            if usage:
-                incoming = int(usage.get('prompt_tokens', usage.get('input_tokens', incoming_est)))
-                outgoing = int(usage.get('completion_tokens', usage.get('output_tokens', 0)))
-                cost = self.price(panel, model, incoming, outgoing)
-                self.charge(uid, rid, 'chat', model, incoming, outgoing, cost, False)
-            elif request_started:
-                # Unknownкнопка «🏠 Меню»led calls keep their full reservation in the local ledger.
-                self.charge(uid, rid, 'chat', model, incoming_est, outgoing_max, estimated_cost, True)
-            else:
-                self.store.write('DELETE FROM reservations WHERE id=?', (rid,))
             try:
+                if response is not None:
+                    response.close()
+                    response._ai_session.close()
+                incoming = provider_token_count(usage, 'prompt_tokens', 'input_tokens')
+                outgoing = provider_token_count(usage, 'completion_tokens', 'output_tokens')
+                if incoming is not None and outgoing is not None:
+                    cost = self.price(panel, model, incoming, outgoing)
+                    self.charge(uid, rid, 'chat', model, incoming, outgoing, cost, False)
+                elif request_started:
+                    self.charge(uid, rid, 'chat', model, incoming_est, outgoing_max, estimated_cost, True)
+                else:
+                    self.store.write('DELETE FROM reservations WHERE id=?', (rid,))
+            finally:
                 if status is not None:
-                    self.bot.delete_message(uid, status.message_id)
-            except Exception:
-                pass
+                    try:
+                        self.bot.delete_message(uid, status.message_id)
+                    except Exception:
+                        pass
 
     def formats(self, uid, cid=None):
         prefix = 'save' if cid else 'format'
