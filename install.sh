@@ -128,8 +128,18 @@ if [[ -f "$stage/setup/settings.json" ]]; then cp "$stage/setup/settings.json" "
 for file in main.py README.md requirements.txt install.sh LICENSE; do cp "$stage/source/$file" "$app/$file"; done
 # Preserve local behavior/price settings on updates.
 [[ -f "$app/config.json" ]] || cp "$stage/source/config.json" "$app/config.json"
-AI_CHAT_DATA_DIR="$data" PYTHONDONTWRITEBYTECODE=1 "$app/.venv/bin/python" -c "import sys; sys.path.insert(0,'$app'); import main; c=main.configuration(); main.Store(c['data_path'])"
-AI_CHAT_DATA_DIR="$data" "$app/.venv/bin/python" "$app/main.py" --prepare-speech
+speech_backend=$(AI_CHAT_DATA_DIR="$data" PYTHONDONTWRITEBYTECODE=1 "$app/.venv/bin/python" - "$app" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import main
+config = main.configuration()
+main.Store(config['data_path'])
+print(config['transcription_backend'])
+PY
+)
+if [[ "$speech_backend" != api ]]; then
+  AI_CHAT_DATA_DIR="$data" "$app/.venv/bin/python" "$app/main.py" --prepare-speech
+fi
 cat > "$unit" <<'SERVICE'
 [Unit]
 Description=AI Chat Telegram Bot
