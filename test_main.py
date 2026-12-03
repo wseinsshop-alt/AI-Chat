@@ -1,11 +1,13 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from main import configuration, provider_token_count, telegram_command
+from main import AIChat, configuration, provider_token_count, telegram_command
 
 
 class ChatRegressionTests(unittest.TestCase):
@@ -39,3 +41,74 @@ class ChatRegressionTests(unittest.TestCase):
                 with patch.dict(os.environ, AI_CHAT_TOKEN='override', AI_CHAT_ADMIN_IDS='3'):
                     explicit = configuration()
                     self.assertEqual((explicit['telegram_token'], explicit['admin_ids']), ('override', [3]))
+
+
+class ReplyTests(unittest.TestCase):
+    def setUp(self):
+        self.app = AIChat.__new__(AIChat)
+        self.app.bot = Mock()
+        self.app.bottom = Mock(return_value=None)
+        self.app.menu_lock = threading.Lock()
+        self.app.menu_ids = {}
+        self.job = SimpleNamespace(cancel=threading.Event())
+
+    def test_short_text_is_attached_to_the_first_file(self):
+        self.app.send_reply(1, self.job, 'Готово **для тебя** <3', ['first.pdf', 'second.txt'])
+        self.app.bot.send_message.assert_not_called()
+        calls = self.app.bot.send_document.call_args_list
+        self.assertEqual(calls[0].kwargs['caption'], 'Готово <b>для тебя</b> &lt;3')
+        self.assertIsNone(calls[1].kwargs['caption'])
+
+    def test_text_past_caption_limit_is_sent_in_full(self):
+        text = '🙂' * 2050
+        self.app.send_reply(1, self.job, text, ['file.pdf'])
+        messages = [call.args[1] for call in self.app.bot.send_message.call_args_list]
+        self.assertEqual(''.join(messages), text)
+        self.assertTrue(all(len(item.encode('utf-16-le')) <= 8192 for item in messages))
+        self.assertIsNone(self.app.bot.send_document.call_args.kwargs['caption'])
+
+    def test_voice_caption_and_transcript_reach_the_same_request(self):
+        self.app.cfg = {'transcription_backend': 'auto'}
+        self.app.require_subscription = Mock()
+        self.app.prepare_panel = Mock(return_value=True)
+        self.app.download = Mock(return_value=b'fake audio')
+        self.app.transcribe_api = Mock(side_effect=ValueError('Unavailable'))
+        self.app.local_transcribe = Mock(return_value='Список покупок')
+        self.app.route_input = Mock()
+        message = SimpleNamespace(voice=SimpleNamespace(duration=20), audio=None, caption='Сделай PDF')
+        self.app.transcribe(1, self.job, message)
+        self.app.route_input.assert_called_once_with(1, self.job, 'Сделай PDF\n\nРасшифровка аудио:\nСписок покупок')
+        self.app.bot.send_message.assert_not_called()
+
+    def test_picture_file_with_no_extension_routes_by_mime_type(self):
+        self.app.prepare_panel = Mock()
+        self.app.download = Mock(return_value=b'fake picture')
+        self.app.generation = Mock()
+        message = SimpleNamespace(content_type='document', caption='Что на фото?',
+                                  document=SimpleNamespace(file_name='upload', mime_type='image/png'))
+        with patch('main.image_content', return_value=['image payload']) as image_content:
+            self.app.attachment(1, self.job, message)
+        image_content.assert_called_once_with(b'fake picture', 'Что на фото?')
+        self.app.generation.assert_called_once_with(1, self.job, ['image payload'], fmt=None, notice='')
+
+    def test_completed_model_reply_sends_text_with_the_requested_file(self):
+        self.app.cfg = {'history_messages': 10, 'system_prompt': 'Test', 'max_output_tokens': 1024}
+        self.app.require_subscription = Mock()
+        self.app.store = Mock()
+        self.app.store.chat.return_value = {'id': 5, 'title': 'Test', 'panel': 2, 'model': 'model'}
+        self.app.store.panel.return_value = {'stream': False}
+        self.app.store.history.return_value = []
+        self.app.store.answer_style.return_value = 'balanced'
+        self.app.price = Mock(return_value=None)
+        self.app.reserve = Mock(return_value='reservation')
+        self.app.charge = Mock()
+        files = {'files': [{'name': 'result.txt', 'format': 'txt', 'content': 'Содержимое'}]}
+        output = 'Вот файл.\n\n```ai-files\n' + json.dumps(files) + '\n```'
+        response = Mock()
+        response.iter_content.return_value = iter([json.dumps({'choices': [{'message': {'content': output}}]}).encode()])
+        self.app.provider = Mock(return_value=Mock(request=Mock(return_value=response)))
+        self.app._generation_once(1, self.job, 'Сделай TXT и поясни', fmt='txt')
+        self.app.bot.send_message.assert_not_called()
+        call = self.app.bot.send_document.call_args
+        self.assertEqual(call.args[1].name, 'result.txt')
+        self.assertEqual(call.kwargs['caption'], 'Вот файл.')

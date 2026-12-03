@@ -36,7 +36,7 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 from requests.adapters import HTTPAdapter
 import telebot
-from telebot import types
+from telebot import types, util
 from cryptography.fernet import Fernet
 from PIL import Image, ImageOps
 from pypdf import PdfReader
@@ -1139,7 +1139,8 @@ class AIChat:
         keys = keys or self.main_keys(uid)
         items = [item for row in keys.to_dict().get('inline_keyboard',[]) for item in row
                  if item.get('callback_data') not in ('home','stop')]
-        items += [{'text':'🏠 Меню','callback_data':'home','style':'primary'}]
+        items += [{'text':'🏠 Меню','callback_data':'home','style':'primary'},
+                  {'text':'⏹ Стоп','callback_data':'stop','style':'danger'}]
         routes, buttons = {}, []
         for item in items:
             label = readable_name(item['text'])
@@ -1473,6 +1474,10 @@ class AIChat:
             self.jobs[uid] = job
         def worker():
             try:
+                try:
+                    self.bot.send_chat_action(uid, 'typing')
+                except Exception:
+                    pass
                 function(job)
             except Cancelled:
                 self.tell(uid, '⏹ Запрос остановлен. Провайдер всё ещё может учесть уже выполненную работу.')
@@ -1526,7 +1531,7 @@ class AIChat:
                   'Для рисования бот найдёт модель изображений в этой панели. Можно выбрать её вручную через «Модели». Поддержка рисования зависит от панели.',
                   keyboard([btn('🧠 Сменить модель', 'models'), btn('↩ Отмена', 'home')]))
 
-    def send_pictures(self, uid, job, references, as_file=False):
+    def send_pictures(self, uid, job, references, as_file=False, caption=None):
         unique = list(dict.fromkeys(references))
         if len(unique) > 4:
             raise ValueError('За один ответ можно получить не более четырёх изображений.')
@@ -1542,9 +1547,10 @@ class AIChat:
                     raise ValueError('Для отправки файлом нужны PNG, JPEG, WEBP или GIF.')
                 original = io.BytesIO(raw)
                 original.name = 'AI-Chat.' + ext
-                self.bot.send_document(uid, original,reply_markup=self.bottom(uid))
+                self.bot.send_document(uid, original, caption=caption, parse_mode='HTML', reply_markup=self.bottom(uid))
             else:
-                self.bot.send_photo(uid, photo,reply_markup=self.bottom(uid))
+                self.bot.send_photo(uid, photo, caption=caption, parse_mode='HTML', reply_markup=self.bottom(uid))
+            caption = None
 
     def generate_image(self, uid, job, prompt):
         if not prompt.strip() or len(prompt) > 20000:
@@ -1574,9 +1580,8 @@ class AIChat:
                 raise ValueError('Некорректная цена изображения в image_prices.')
         estimate = len(prompt.encode()) + int(self.cfg['max_output_tokens'])
         rid = self.reserve(uid, model, estimate, cost)
-        started, response, status, usage = False, None, None, None
+        started, response, usage = False, None, None
         try:
-            status = self.bot.send_message(uid, '✦ Рисую…', reply_markup=keyboard([btn('⏹ Стоп', 'stop:'+job.token, 'danger')]))
             if job.cancel.is_set():
                 raise Cancelled()
             payload = {'model': model, 'prompt': prompt, 'n': 1}
@@ -1610,19 +1615,32 @@ class AIChat:
                 self.charge(uid, rid, 'image', model, incoming, outgoing, cost, not bool(usage))
             else:
                 self.store.write('DELETE FROM reservations WHERE id=?', (rid,))
-            if status is not None:
-                self.erase(status)
+    @staticmethod
+    def reply_html(text):
+        return re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', html.escape(text))
 
-
-    def send_answer(self, uid, text, cid):
+    def send_reply(self, uid, job, text='', documents=(), pictures=()):
         with self.menu_lock:
             self.menu_ids.pop(uid, None)
-        for pos in range(0, len(text), 1800):
-            chunk = html.escape(text[pos:pos + 1800])
-            chunk = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', chunk)
-            self.bot.send_message(uid, chunk, parse_mode='HTML', reply_markup=self.bottom(uid))
+        caption = None
+        if (documents or pictures) and len(text.encode('utf-16-le')) <= 2048 and text.strip():
+            caption, text = self.reply_html(text), ''
+        for chunk in util.smart_split(text):
+            parts = util.smart_split(chunk, 2048) if len(chunk.encode('utf-16-le')) > 8192 else [chunk]
+            for part in parts:
+                if job.cancel.is_set():
+                    raise Cancelled()
+                if part.strip():
+                    self.bot.send_message(uid, self.reply_html(part), parse_mode='HTML', reply_markup=self.bottom(uid))
+        for file in documents:
+            if job.cancel.is_set():
+                raise Cancelled()
+            self.bot.send_document(uid, file, caption=caption, parse_mode='HTML', reply_markup=self.bottom(uid))
+            caption = None
+        if pictures:
+            self.send_pictures(uid, job, pictures, caption=caption)
 
-    def generation(self, uid, job, content, cid=None, fmt=None, retry=False):
+    def generation(self, uid, job, content, cid=None, fmt=None, retry=False, notice=''):
         if job.cancel.is_set():
             raise Cancelled()
         self.require_subscription(uid)
@@ -1656,12 +1674,12 @@ class AIChat:
             self.store.write('UPDATE chats SET panel=?,model=? WHERE id=? AND owner=?',(pid,model,chat['id'],uid))
             self.store.write('UPDATE users SET active=?,current_chat=? WHERE id=?',(pid,chat['id'],uid))
             try:
-                return self._generation_once(uid,job,content,cid=chat['id'],fmt=fmt,retry=retry)
+                return self._generation_once(uid,job,content,cid=chat['id'],fmt=fmt,retry=retry,notice=notice)
             except ProviderQuotaError:
                 failed_panels.add(pid)
         raise ValueError('У доступных панелей исчерпан баланс. Администратор может пополнить их или настроить резервные модели.')
 
-    def _generation_once(self, uid, job, content, cid=None, fmt=None, retry=False):
+    def _generation_once(self, uid, job, content, cid=None, fmt=None, retry=False, notice=''):
         chat = self.owned_chat(uid, cid) if cid else self.store.chat(uid)
         panel = self.store.panel(uid, chat['panel'])
         if not panel:
@@ -1691,7 +1709,7 @@ class AIChat:
         elif style == 'detailed':
             instruction += ' Объясняй подробно, структурированно, с примерами, когда они помогают.'
         if fmt:
-            instruction += f' Пользователь запросил настоящий файл {fmt}. Приложение само создаст и прикрепит его в Telegram из твоего ответа. Подготовь только содержимое документа. Не пиши, что не можешь прикрепить файл, не обещай ссылку и не давай инструкций самостоятельного сохранения.'
+            instruction += f' Приложение создаст и прикрепит файл {fmt} в Telegram. Если нужен только файл, верни его содержимое. Не обещай ссылку или ручное сохранение.'
             if fmt == 'xlsx':
                 instruction += ' Верни только JSON-массив строк таблицы: [["Заголовок"],["Значение"]], без ограждений.'
             elif fmt == 'pptx':
@@ -1704,6 +1722,11 @@ class AIChat:
                 instruction += ' Верни только CSV с заголовком.'
             else:
                 instruction += ' Используй простые заголовки и абзацы. Не используй широкие Markdown-таблицы.'
+            instruction += (' Если пользователь также просит пояснение в чате, напиши его обычным текстом '
+                            'и вынеси содержимое файла в блок '
+                            '```ai-files\n{"files":[{"name":"document.' + fmt + '","format":"' + fmt +
+                            '","content":"Содержимое файла"}]}\n```. Для структурированного файла '
+                            'используй описанную выше структуру в поле content.')
         else:
             instruction += (
                 ' Приложение умеет создавать настоящие PDF, DOCX, XLSX, TXT, MD, CSV, PPTX, JSON, HTML и ZIP.'
@@ -1730,9 +1753,7 @@ class AIChat:
         response = None
         request_started = False
         finish = None
-        status = None
         try:
-            status = self.bot.send_message(uid, '✦ Думаю…', reply_markup=keyboard([btn('⏹ Стоп', 'stop:'+job.token, 'danger')]))
             if job.cancel.is_set():
                 raise Cancelled()
             payload = {'model': model, 'messages': messages, 'max_tokens': outgoing_max, 'stream': bool(panel['stream'])}
@@ -1742,7 +1763,6 @@ class AIChat:
             response = self.provider(panel, uid).request('/chat/completions', payload, stream=bool(panel['stream']))
             job.response = response
             if panel['stream']:
-                last_edit = now()
                 for raw in response.iter_lines(chunk_size=256):
                     if job.cancel.is_set():
                         raise Cancelled()
@@ -1765,13 +1785,6 @@ class AIChat:
                         finish = choice.get('finish_reason') or finish
                     if len(answer) > 24 * 1024 * 1024:
                         raise ValueError('Ответ слишком большой; уменьши лимит генерации.')
-                    if now() - last_edit > 2 and answer and len(answer) < 120000 and 'data:image' not in answer and 'ai-files' not in answer:
-                        try:
-                            self.bot.edit_message_text('✦ ' + answer[-2800:], uid, status.message_id,
-                                                       reply_markup=keyboard([btn('⏹ Стоп','stop:'+job.token,'danger')]))
-                        except Exception:
-                            pass
-                        last_edit = now()
             else:
                 result = json.loads(bounded_response(response, 24 * 1024 * 1024, job.cancel))
                 choice = result['choices'][0]
@@ -1812,46 +1825,34 @@ class AIChat:
             if chat['title'] == 'Новый чат':
                 title = content if isinstance(content, str) else content[0].get('text', 'Изображение')
                 self.store.write('UPDATE chats SET title=? WHERE id=? AND owner=?', (title[:50], chat['id'], uid))
-            for file in prepared_files:
-                if job.cancel.is_set():
-                    raise Cancelled()
-                self.bot.send_document(uid, file,reply_markup=self.bottom(uid))
-            if pictures:
-                self.send_pictures(uid, job, pictures)
+            reply = answer
             if fmt and answer.strip() and not prepared_files:
-                self.bot.send_document(uid, create_document(answer, fmt),reply_markup=self.bottom(uid))
-            elif answer.strip():
-                self.send_answer(uid, answer, chat['id'])
+                prepared_files.append(create_document(answer, fmt))
+                reply = ''
+            if finish == 'length':
+                notice = '\n'.join(filter(None, (notice, '⚠️ Достигнут лимит модели. Ответ или файл может быть неполным.')))
+            self.send_reply(uid, job, '\n\n'.join(filter(None, (reply, notice))), prepared_files, pictures)
             for prompt in image_jobs:
                 try:
                     self.generate_image(uid, job, prompt)
                 except ProviderQuotaError:
                     raise ValueError('Баланс API изображений исчерпан. Текстовый ответ сохранён.') from None
-            if finish == 'length':
-                self.tell(uid, '⚠️ Достигнут лимит ответа модели. Ответ или файл может быть неполным.')
         except ProviderQuotaError:
             request_started = False
             raise
         finally:
-            try:
-                if response is not None:
-                    response.close()
-                    response._ai_session.close()
-                incoming = provider_token_count(usage, 'prompt_tokens', 'input_tokens')
-                outgoing = provider_token_count(usage, 'completion_tokens', 'output_tokens')
-                if incoming is not None and outgoing is not None:
-                    cost = self.price(panel, model, incoming, outgoing)
-                    self.charge(uid, rid, 'chat', model, incoming, outgoing, cost, False)
-                elif request_started:
-                    self.charge(uid, rid, 'chat', model, incoming_est, outgoing_max, estimated_cost, True)
-                else:
-                    self.store.write('DELETE FROM reservations WHERE id=?', (rid,))
-            finally:
-                if status is not None:
-                    try:
-                        self.bot.delete_message(uid, status.message_id)
-                    except Exception:
-                        pass
+            if response is not None:
+                response.close()
+                response._ai_session.close()
+            incoming = provider_token_count(usage, 'prompt_tokens', 'input_tokens')
+            outgoing = provider_token_count(usage, 'completion_tokens', 'output_tokens')
+            if incoming is not None and outgoing is not None:
+                cost = self.price(panel, model, incoming, outgoing)
+                self.charge(uid, rid, 'chat', model, incoming, outgoing, cost, False)
+            elif request_started:
+                self.charge(uid, rid, 'chat', model, incoming_est, outgoing_max, estimated_cost, True)
+            else:
+                self.store.write('DELETE FROM reservations WHERE id=?', (rid,))
 
     def formats(self, uid, cid=None):
         prefix = 'save' if cid else 'format'
@@ -1931,26 +1932,24 @@ class AIChat:
         mode = self.cfg.get('transcription_backend','auto')
         if mode not in ('auto','api','local'):
             raise ValueError('Неверная настройка transcription_backend.')
-        status = self.bot.send_message(uid,'✦ Распознаю голос…',
-                    reply_markup=keyboard([btn('⏹ Стоп','stop:'+job.token,'danger')]))
-        try:
-            text = None
-            if mode != 'local':
-                try:
-                    text = self.transcribe_api(uid,job,message,raw)
-                except Cancelled:
-                    raise
-                except Exception:
-                    if job.cancel.is_set():
-                        raise Cancelled()
-                    if mode=='api':
-                        raise ValueError('Панель не распознала аудио. Проверь модель и /audio/transcriptions или включи локальное распознавание.') from None
-            if text is None:
-                text = self.local_transcribe(uid,job,raw)
-            if job.cancel.is_set():
-                raise Cancelled()
-        finally:
-            self.erase(status)
+        text = None
+        if mode != 'local':
+            try:
+                text = self.transcribe_api(uid,job,message,raw)
+            except Cancelled:
+                raise
+            except Exception:
+                if job.cancel.is_set():
+                    raise Cancelled()
+                if mode == 'api':
+                    raise ValueError('Панель не распознала аудио. Проверь модель и /audio/transcriptions или включи локальное распознавание.') from None
+        if text is None:
+            text = self.local_transcribe(uid,job,raw)
+        if job.cancel.is_set():
+            raise Cancelled()
+        caption = (getattr(message, 'caption', None) or '').strip()
+        if caption:
+            text = caption + '\n\nРасшифровка аудио:\n' + text
         self.route_input(uid,job,text)
 
     def transcribe_api(self, uid, job, message, raw):
@@ -2687,25 +2686,28 @@ class AIChat:
             self.launch(uid, lambda job: self.route_input(uid, job, text))
 
     def attachment(self, uid, job, message):
-        self.prepare_panel(uid)
         if message.content_type in ('voice', 'audio'):
             self.transcribe(uid, job, message)
             return
+        self.prepare_panel(uid)
         obj = message.photo[-1] if message.content_type == 'photo' else message.document
         raw = self.download(obj)
         if job.cancel.is_set():
             raise Cancelled()
-        name = getattr(obj, 'file_name', None) or 'photo.jpg'
+        name = getattr(obj, 'file_name', None) or ('photo.jpg' if message.content_type == 'photo' else 'document')
         caption = message.caption or ''
-        if message.content_type == 'photo' or Path(name).suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'):
+        notice = ''
+        mime_type = getattr(obj, 'mime_type', None)
+        if (message.content_type == 'photo' or mime_type in ('image/jpeg', 'image/png', 'image/webp', 'image/gif')
+                or Path(name).suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp', '.gif')):
             content = image_content(raw, caption)
         else:
             extracted, clipped = read_document(raw, name)
             if clipped:
-                self.tell(uid, '⚠️ Для анализа взяты первые 60 000 символов документа.')
+                notice = '⚠️ Для анализа взяты первые 60 000 символов документа.'
             content = (caption or 'Проанализируй документ и выдели главное.') + '\n\nФайл: ' + name + '\n--- Начало данных ---\n' + extracted + '\n--- Конец данных ---'
         output = requested_output(caption)
-        self.generation(uid, job, content, fmt=output if output in FORMATS else None)
+        self.generation(uid, job, content, fmt=output if output in FORMATS else None, notice=notice)
 
     def maintenance(self):
         while not self.closed.is_set():
