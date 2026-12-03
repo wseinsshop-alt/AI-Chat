@@ -6,24 +6,42 @@ umask 077
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
   accent=$'\033[1;36m'
   green=$'\033[1;32m'
+  bold=$'\033[1m'
   reset=$'\033[0m'
 else
-  accent='' green='' reset=''
+  accent='' green='' bold='' reset=''
 fi
 
+rule='──────────────────────────────────────────────────────────'
+
+banner() {
+  printf '\n%s%s\n' "$accent" "$rule"
+  cat <<'BANNER'
+     .----------------.
+     |   o   o   o    |
+     '----.  .--------'
+          | /
+          |/
+BANNER
+  printf '%s\n  %s%s%s\n  %s\n%s%s%s\n' \
+    "$reset" "$bold" 'AI-Chat · Telegram-бот' "$reset" \
+    'Ubuntu 22.04+ / Debian 12+ · Python 3.10+ · systemd' "$accent" "$rule" "$reset"
+}
+
 section() {
-  printf '\n%s── %s ──%s\n' "$accent" "$1" "$reset"
+  printf '\n%s%s%s\n  %s%s%s\n%s%s%s\n\n' \
+    "$accent" "$rule" "$reset" "$bold" "$1" "$reset" "$accent" "$rule" "$reset"
 }
 
 show_result() {
-  printf '\n%s[OK]%s Служба %s запущена и включена в автозагрузку.\n' "$green" "$reset" "$1"
+  section 'Установка завершена'
+  printf '  %s[OK]%s Служба %s запущена и включена в автозагрузку.\n' "$green" "$reset" "$1"
   printf '  Открой бота в Telegram и отправь /start.\n'
   printf '  Резервная копия: %s\n' "$2"
   printf '  Журнал: sudo journalctl -u %s -n 30 --no-pager\n\n' "$1"
 }
 
-section 'AI-Chat · Telegram-бот'
-printf '  %s\n' 'Ubuntu 22.04+ / Debian 12+ · Python 3.10+ · systemd'
+banner
 
 if [[ ${EUID} -ne 0 ]]; then echo 'Run with sudo bash install.sh (or as root).' >&2; exit 1; fi
 [[ -d /run/systemd/system ]] || { echo 'A server with systemd is required.' >&2; exit 1; }
