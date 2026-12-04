@@ -1298,6 +1298,15 @@ class AIChat:
                 raise ValueError('Доступ к панели отозван.')
         return Provider(panel, self.store.cipher)
 
+    def panel_models(self, uid, panel, refresh=False):
+        cached = self.catalog_cache.get(panel['id'], {})
+        key = (panel['url'], panel['token'])
+        if not refresh and cached.get('key') == key and cached.get('expires', 0) > now():
+            return cached['models']
+        models = self.provider(panel, uid).models()
+        self.catalog_cache[panel['id']] = {'key': key, 'expires': now() + 600, 'models': models}
+        return models
+
 
     def models(self, uid, page=0, query='', favorites=False, refresh=False):
         panels = self.store.available_panels(uid)
@@ -1306,13 +1315,7 @@ class AIChat:
         if refresh or not cached or cached.get('signature') != signature or cached.get('expires', 0) < now():
             def fetch(p):
                 try:
-                    old = self.catalog_cache.get(p['id'], {})
-                    key = (p['url'], p['token'])
-                    if not refresh and old.get('key') == key and old.get('expires',0) > now():
-                        models = old['models']
-                    else:
-                        models = self.provider(p, uid).models()
-                        self.catalog_cache[p['id']] = {'key':key,'expires':now()+600,'models':models}
+                    models = self.panel_models(uid, p, refresh)
                     return [(p['id'], m, p['name']) for m in models], None
                 except Exception:
                     return [], p['name']
@@ -1640,32 +1643,33 @@ class AIChat:
         if pictures:
             self.send_pictures(uid, job, pictures, caption=caption)
 
+    def completion_choices(self, uid, job, original):
+        yield original
+        entries = []
+        for panel in self.store.available_panels(uid):
+            if job.cancel.is_set():
+                raise Cancelled()
+            if panel['id'] == original[0]:
+                continue
+            try:
+                entries.extend((panel['id'], model) for model in self.panel_models(uid, panel))
+            except Exception:
+                continue
+        priorities = dict.fromkeys([original[1], *self.cfg.get('failover_priority', [])])
+        for model in priorities:
+            yield from ((pid, candidate) for pid, candidate in entries if candidate == model)
+
     def generation(self, uid, job, content, cid=None, fmt=None, retry=False, notice=''):
         if job.cancel.is_set():
             raise Cancelled()
         self.require_subscription(uid)
-        chat = self.owned_chat(uid,cid) if cid else self.store.chat(uid)
-        original = (chat['panel'],chat['model'] or self.store.preferred_model(uid,self.store.panel(uid,chat['panel'])))
-        entries = []
-        for p in self.store.available_panels(uid):
-            try:
-                cached = self.catalog_cache.get(p['id'],{})
-                key = (p['url'],p['token'])
-                if cached.get('key')==key and cached.get('expires',0)>now():
-                    models = cached['models']
-                else:
-                    models = self.provider(p,uid).models()
-                    self.catalog_cache[p['id']] = {'key':key,'expires':now()+600,'models':models}
-                entries.extend((p['id'],m) for m in models)
-            except Exception:
-                continue
-        priorities = self.cfg.get('failover_priority',[])
-        reserves = [(pid,m) for pid,m in entries if m==original[1] and pid!=original[0]]
-        for model in priorities:
-            reserves.extend((pid,m) for pid,m in entries if m==model and (pid,m)!=original)
-        choices = list(dict.fromkeys([original]+reserves))
+        chat = self.owned_chat(uid, cid) if cid else self.store.chat(uid)
+        panel = self.store.panel(uid, chat['panel'])
+        if not panel:
+            raise ValueError('Доступ к панели отозван.')
+        original = (chat['panel'], chat['model'] or self.store.preferred_model(uid, panel))
         failed_panels = set()
-        for pid, model in choices:
+        for pid, model in self.completion_choices(uid, job, original):
             if job.cancel.is_set():
                 raise Cancelled()
             if pid in failed_panels or not self.store.panel(uid,pid):

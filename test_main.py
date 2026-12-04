@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from main import AIChat, configuration, provider_token_count, telegram_command
+from main import AIChat, ProviderQuotaError, configuration, provider_token_count, telegram_command
 
 
 class ChatRegressionTests(unittest.TestCase):
@@ -41,6 +41,38 @@ class ChatRegressionTests(unittest.TestCase):
                 with patch.dict(os.environ, AI_CHAT_TOKEN='override', AI_CHAT_ADMIN_IDS='3'):
                     explicit = configuration()
                     self.assertEqual((explicit['telegram_token'], explicit['admin_ids']), ('override', [3]))
+
+
+class FailoverTests(unittest.TestCase):
+    def setUp(self):
+        self.app = AIChat.__new__(AIChat)
+        self.app.cfg = {'failover_priority': ['backup']}
+        self.app.store = Mock()
+        self.app.store.chat.return_value = {'id': 5, 'panel': 1, 'model': 'active'}
+        self.app.store.available_panels.return_value = [{'id': 1}, {'id': 2}, {'id': 3}]
+        self.app.require_subscription = Mock()
+        self.app._generation_once = Mock()
+        self.app.panel_models = Mock(side_effect=lambda uid, panel: {2: ['backup'], 3: ['active']}[panel['id']])
+        self.job = SimpleNamespace(cancel=threading.Event())
+
+    def test_primary_request_does_not_wait_for_other_catalogs(self):
+        self.app.generation(1, self.job, 'Question')
+        self.app._generation_once.assert_called_once()
+        self.app.store.available_panels.assert_not_called()
+
+    def test_quota_falls_back_to_same_model_before_priorities(self):
+        self.app._generation_once.side_effect = [ProviderQuotaError(), ProviderQuotaError(), None]
+        self.app.generation(1, self.job, 'Question')
+        requested = [call.args[1] for call in self.app.store.write.call_args_list
+                     if call.args[0].startswith('UPDATE chats ')]
+        self.assertEqual(requested, [(1, 'active', 5, 1), (3, 'active', 5, 1), (2, 'backup', 5, 1)])
+        self.assertEqual([call.args[1]['id'] for call in self.app.panel_models.call_args_list], [2, 3])
+
+    def test_other_provider_errors_do_not_start_failover(self):
+        self.app._generation_once.side_effect = ValueError('Provider returned an unknown error')
+        with self.assertRaises(ValueError):
+            self.app.generation(1, self.job, 'Question')
+        self.app.store.available_panels.assert_not_called()
 
 
 class ReplyTests(unittest.TestCase):
