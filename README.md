@@ -5,7 +5,7 @@
 
 **Один список моделей · Личная история · Текст, фото, голос и файлы**
 
-[Установка](#install) · [Как пользоваться](#usage) · [Администратору](#admin) · [Требования](#requirements)
+[Установка](#install) · [Pterodactyl](#pterodactyl) · [Как пользоваться](#usage) · [Администратору](#admin) · [Требования](#requirements)
 
 </div>
 
@@ -139,6 +139,28 @@ sudo journalctl -u ai-chat -n 40 --no-pager
 ```
 
 Сменить токен и ID можно командой `sudo bash /opt/ai-chat/install.sh --configure`. При запуске приоритет у переменных `AI_CHAT_TOKEN` и `AI_CHAT_ADMIN_IDS`, затем у сохранённого `settings.json`, затем у прежних значений в `config.json`.
+
+<a id="pterodactyl"></a>
+### Установка через Pterodactyl без SSH
+
+Язык проекта — **Python**. В панели выбери шаблон **Python Generic** (egg `python generic`) с образом **Python 3.12**. Минимальная версия Python — 3.10. Для бота нужен исходящий HTTPS к Telegram, PyPI и выбранным API-панелям. Бот получает сообщения через polling, поэтому публичный HTTP-порт ему не требуется.
+
+1. На новом сервере, который создаётся для загрузки файлов вручную, включи **User Uploaded Files** (`USER_UPLOAD=1`), если такое поле есть. Скачай [ZIP с проектом](https://github.com/wseinsshop-alt/AI-Chat/archive/refs/heads/main.zip). Загрузи и распакуй его через **Files** либо загрузи распакованные файлы. Размести `main.py`, `requirements.txt` и `config.json` на верхнем уровне **Files**, в `/home/container`.
+2. В **Startup** укажи `main.py` в поле **App py file** (`PY_FILE`) и `requirements.txt` в поле **Requirements file** (`REQUIREMENTS_FILE`). В Python Generic зависимости установятся при запуске. Если хостинг предоставляет свой Python-egg, ему нужно сначала установить зависимости из `requirements.txt`, а затем выполнить `python -u main.py` из `/home/container`. Закрытые настройки может изменить администратор хостинга.
+3. Задай `AI_CHAT_TOKEN` и `AI_CHAT_ADMIN_IDS` в переменных запуска, если администратор добавил такие поля. Токен выдаёт BotFather, несколько числовых Telegram ID можно перечислить через запятую. Укажи `AI_CHAT_DATA_DIR=/home/container/data` для сохранения базы, настроек и ключа. Если поля для переменных нет, укажи `"data_dir": "/home/container/data"` в `config.json`, создай через **Files** папку `data`, а в ней файл `settings.json` с содержимым ниже. Замени токен и ID своими значениями. Храни этот файл только в каталоге сервера и ограничь доступ к **Files**.
+
+   ```json
+   {
+     "telegram_token": "ВСТАВЬ_ТОКЕН_ОТ_BOTFATHER",
+     "admin_ids": [123456789]
+   }
+   ```
+
+4. Нажми **Start**, дождись в **Console** строки `AI Chat запущен.` и отправь боту `/start` в Telegram. Если строка уже появилась, а панель всё ещё показывает **Starting**, попроси администратора указать `{"done":["AI Chat запущен."]}` в конфигурации запуска egg.
+
+Для создания PDF нужен пакет `fonts-dejavu-core` внутри образа. Для локального распознавания голоса при первом использовании нужен доступ к Hugging Face для загрузки модели. Если у панели есть API распознавания, можно задать `"transcription_backend": "api"` в `config.json`.
+
+При ручном обновлении останови бота, сохрани копию каталога `data`, отдельно сохрани `secret.key`, замени файлы проекта из нового ZIP и запусти сервер. Сохрани свой `config.json` с настройками. Если переносишь бота с VPS, останови старый процесс и перенеси содержимое `/var/lib/ai-chat/` в `data` перед запуском. Для одного токена запускай один экземпляр бота.
 
 ## Форматы и ограничения
 
