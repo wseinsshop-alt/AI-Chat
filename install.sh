@@ -88,7 +88,7 @@ commands() {
 next_steps() {
   section 'Первый запуск в Telegram'
   printf '  %s01%s  Отправьте боту /start в личном чате.\n' "$accent" "$reset"
-  printf '  %s02%s  Откройте «Админка → Панели» и добавьте адрес API и ключ.\n' "$accent" "$reset"
+  printf '  %s02%s  Нажмите «Подключить провайдера» и пройдите три шага.\n' "$accent" "$reset"
   printf '  %s03%s  Выберите модель и отправьте первый вопрос.\n' "$accent" "$reset"
   commands
 }
