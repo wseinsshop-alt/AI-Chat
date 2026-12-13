@@ -38,6 +38,28 @@ class ChatRegressionTests(unittest.TestCase):
         self.assertEqual(provider_token_count({'prompt_tokens': None, 'input_tokens': '15'}, *fields), 15)
         self.assertEqual(provider_token_count({'prompt_tokens': 0}, *fields), 0)
 
+    def test_admin_ids_are_consistent_in_files_and_environment(self):
+        from main import admin_ids
+        self.assertEqual(admin_ids("12, 34, 56; 12"), [12, 34, 56])
+        self.assertEqual(admin_ids(["12", 34]), [12, 34])
+        for value in ([True], "12 34", [-1], [0], [1.5], [2**63], "4,invalid", {"1": True}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "Telegram ID"):
+                admin_ids(value)
+
+    def test_invalid_setup_preserves_settings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = root / 'config.json'
+            config.write_text('{}', encoding='utf-8')
+            saved = root / 'settings.json'
+            saved.write_text(json.dumps({'telegram_token': '123:' + 'T'*24, 'admin_ids': [1]}), encoding='utf-8')
+            before = saved.read_bytes()
+            with patch.dict(os.environ, AI_CHAT_CONFIG=str(config), AI_CHAT_DATA_DIR=temporary), \
+                    patch('main.os.isatty', return_value=True), patch('main.getpass.getpass', return_value=''), \
+                    patch('builtins.input', return_value='12 34'), self.assertRaises(ValueError):
+                configuration(setup=True)
+            self.assertEqual(saved.read_bytes(), before)
+
     def test_credential_rotation_and_overrides(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

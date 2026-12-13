@@ -4,6 +4,7 @@ __pycache__/
 .env
 data/
 settings.json
+settings.json.tmp
 secret.key
 *.db
 *.db-*

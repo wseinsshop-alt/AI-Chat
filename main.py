@@ -130,6 +130,20 @@ class PinnedHTTPSAdapter(HTTPAdapter):
             pool_kwargs={'assert_hostname': self.hostname, 'server_hostname': self.hostname})
 
 
+def admin_ids(value):
+    if isinstance(value, str):
+        value = [item for item in re.split(r'\s*[,;]\s*', value.strip()) if item]
+    if not isinstance(value, list):
+        raise ValueError('Укажите список Telegram ID администраторов.')
+    result = []
+    for item in value:
+        if not re.fullmatch(r'[0-9]{1,19}', str(item)) or not 0 < int(item) <= 2**63 - 1:
+            raise ValueError('Проверьте Telegram ID. Нужны положительные целые числа.')
+        if int(item) not in result:
+            result.append(int(item))
+    return result
+
+
 def configuration(setup=False):
     path = Path(os.environ.get('AI_CHAT_CONFIG', str(ROOT / 'config.json')))
     cfg = DEFAULTS | json.loads(path.read_text(encoding='utf-8'))
@@ -142,8 +156,9 @@ def configuration(setup=False):
     settings = json.loads(saved.read_text(encoding='utf-8')) if saved.exists() else {}
     cfg['telegram_token'] = os.environ.get('AI_CHAT_TOKEN') or settings.get('telegram_token') or cfg.get('telegram_token', '')
     admin_env = os.environ.get('AI_CHAT_ADMIN_IDS')
-    cfg['admin_ids'] = ([int(x.strip()) for x in admin_env.split(',') if x.strip()] if admin_env
-                        else settings.get('admin_ids') or cfg.get('admin_ids', []))
+    cfg['admin_ids'] = admin_env or settings.get('admin_ids') or cfg.get('admin_ids', [])
+    if not setup:
+        cfg['admin_ids'] = admin_ids(cfg['admin_ids'])
     if setup or not cfg['telegram_token'] or not cfg['admin_ids']:
         if not os.isatty(0):
             raise ValueError('Сначала выполни python main.py --setup или задай AI_CHAT_TOKEN и AI_CHAT_ADMIN_IDS.')
@@ -151,16 +166,15 @@ def configuration(setup=False):
         if token:
             cfg['telegram_token'] = token
         ids = input('Telegram ID администраторов через запятую (Enter — сохранить текущие): ').strip()
-        if ids:
-            cfg['admin_ids'] = [int(x.strip()) for x in ids.split(',')]
+        cfg['admin_ids'] = admin_ids(ids or cfg['admin_ids'])
         if not cfg['telegram_token'] or not cfg['admin_ids']:
             raise ValueError('Нужны токен и хотя бы один ID администратора.')
         if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]{20,}', cfg['telegram_token']):
             raise ValueError('Неверный формат токена. Скопируй полный токен из BotFather.')
-        if any(not isinstance(uid, int) or uid <= 0 for uid in cfg['admin_ids']):
-            raise ValueError('Telegram ID администратора должен быть положительным числом.')
-        saved.write_text(json.dumps({k: cfg[k] for k in ('telegram_token', 'admin_ids')}), encoding='utf-8')
-        os.chmod(saved, 0o600)
+        temporary = saved.with_suffix('.json.tmp')
+        temporary.write_text(json.dumps({k: cfg[k] for k in ('telegram_token', 'admin_ids')}), encoding='utf-8')
+        os.chmod(temporary, 0o600)
+        temporary.replace(saved)
     cfg['data_path'] = data
     return cfg
 
@@ -2767,10 +2781,15 @@ def main():
     parser.add_argument('--setup', action='store_true', help='Configure credentials outside the repository')
     parser.add_argument('--prepare-speech',action='store_true',help='Download and validate local speech recognition model')
     args = parser.parse_args()
-    cfg = configuration(args.setup)
     if args.setup:
-        print('Настройки сохранены вне репозитория: ' + str(cfg['data_path']))
+        try:
+            configuration(setup=True)
+        except ValueError:
+            print('Проверьте токен BotFather, числовые ID через запятую и формат JSON. Настройки не изменены.')
+            raise SystemExit(1) from None
+        print('Настройки Telegram проверены и сохранены.')
         return
+    cfg = configuration()
     if args.prepare_speech:
         app = AIChat(cfg)
         try:

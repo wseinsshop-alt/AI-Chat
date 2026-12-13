@@ -3,102 +3,188 @@
 set -Eeuo pipefail
 umask 077
 
-if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
-  accent=$'\033[1;36m'
-  green=$'\033[1;32m'
-  bold=$'\033[1m'
-  reset=$'\033[0m'
-else
-  accent='' green='' bold='' reset=''
+accent='' second='' bold='' green='' red='' reset=''
+if [[ -t 1 && -t 2 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
+  accent=$'\033[1;35m' second=$'\033[1;36m'
+  if [[ $TERM == *256color* || ${COLORTERM:-} == truecolor ]]; then
+    accent=$'\033[38;5;177m' second=$'\033[38;5;117m'
+  fi
+  bold=$'\033[1m' green=$'\033[1;32m' red=$'\033[1;31m' reset=$'\033[0m'
 fi
 
-rule='──────────────────────────────────────────────────────────'
+phases=(
+  'Системные пакеты'
+  'Загрузка и проверка проекта'
+  'Окружение Python'
+  'Настройки бота и снимок базы'
+  'Запуск AI-Chat'
+)
 
 banner() {
-  printf '\n%s%s\n' "$accent" "$rule"
-  cat <<'BANNER'
-     .----------------.
-     |   o   o   o    |
-     '----.  .--------'
-          | /
-          |/
-BANNER
-  printf '%s\n  %s%s%s\n  %s\n%s%s%s\n' \
-    "$reset" "$bold" 'AI-Chat · Telegram-бот' "$reset" \
-    'Ubuntu 22.04+ / Debian 12+ · Python 3.10+ · systemd' "$accent" "$rule" "$reset"
+  local width=${COLUMNS:-} size
+  if [[ -z $width && -t 0 ]] && size=$(stty size 2>/dev/null); then width=${size##* }; fi
+  width=${width:-80}
+  printf '\n'
+  if [[ $width =~ ^[0-9]{1,3}$ ]] && (( 10#$width >= 32 )); then
+    printf '  %s%s %s%s%s\n' "$accent" '▄▀▀▄ ▀█▀' "$second" '▄▀▀▀ █  █ ▄▀▀▄ ▀▀█▀▀' "$reset"
+    printf '  %s%s %s%s%s\n' "$accent" '█▄▄█  █ ' "$second" '█    █▀▀█ █▄▄█   █' "$reset"
+    printf '  %s%s %s%s%s\n' "$accent" '█  █ ▄█▄' "$second" '▀▄▄▄ █  █ █  █   █' "$reset"
+    printf '\n'
+  fi
+  printf '  %sAI-Chat%s  /  Личные чаты и модели в Telegram\n' "$bold" "$reset"
+  printf '  %s%s%s  ·  Ubuntu 22.04+ или Debian 12+  /  Python 3.10+\n' "$second" "$1" "$reset"
 }
 
 section() {
-  printf '\n%s%s%s\n  %s%s%s\n%s%s%s\n\n' \
-    "$accent" "$rule" "$reset" "$bold" "$1" "$reset" "$accent" "$rule" "$reset"
+  printf '\n  %s◆%s  %s%s%s\n\n' "$accent" "$reset" "$bold" "$1" "$reset"
 }
 
-show_result() {
-  section 'Установка завершена'
-  printf '  %s[OK]%s Служба %s запущена и включена в автозагрузку.\n' "$green" "$reset" "$1"
-  printf '  Открой бота в Telegram и отправь /start.\n'
-  printf '  Резервная копия: %s\n' "$2"
-  printf '  Журнал: sudo journalctl -u %s -n 30 --no-pager\n\n' "$1"
+stage() {
+  local i total=${#phases[@]}
+  printf '\n  %s' "$accent"
+  for ((i=1; i<=total; i++)); do
+    if (( i < $1 )); then printf '━'
+    elif (( i == $1 )); then printf '●'
+    else printf '·'; fi
+  done
+  printf '%s  %02d/%02d  %s%s%s\n' "$reset" "$1" "$total" "$bold" "${phases[$1-1]}" "$reset"
 }
 
-banner
+fail() {
+  printf '\n  %s×%s  %s\n\n' "$red" "$reset" "$1" >&2
+  exit 1
+}
 
-if [[ ${EUID} -ne 0 ]]; then echo 'Run with sudo bash install.sh (or as root).' >&2; exit 1; fi
-[[ -d /run/systemd/system ]] || { echo 'A server with systemd is required.' >&2; exit 1; }
+# Only package managers use this helper. Keep interactive prompts on the terminal.
+task() {
+  local label=$1 log code started=$SECONDS
+  shift
+  printf '         %s›%s  %s\n' "$second" "$reset" "$label"
+  if [[ ${INSTALL_VERBOSE:-0} == 1 ]]; then
+    "$@"
+    return
+  fi
+  log=$(mktemp) || return 1
+  if "$@" >"$log" 2>&1; then
+    rm -f -- "$log"
+    if (( SECONDS - started >= 5 )); then
+      printf '         %s✓%s  %s с\n' "$green" "$reset" "$((SECONDS-started))"
+    fi
+  else
+    code=$?
+    printf '  %s×%s  %s (код %d)\n' "$red" "$reset" "$label" "$code" >&2
+    tail -n 25 "$log" >&2
+    rm -f -- "$log"
+    return "$code"
+  fi
+}
+
+commands() {
+  section 'Управление на VPS'
+  printf '  Статус    sudo systemctl status ai-chat --no-pager\n'
+  printf '  Журнал    sudo journalctl -u ai-chat -n 30 -f\n\n'
+}
+
+next_steps() {
+  section 'Первый запуск в Telegram'
+  printf '  %s01%s  Отправьте боту /start в личном чате.\n' "$accent" "$reset"
+  printf '  %s02%s  Откройте «Админка → Панели» и добавьте адрес API и ключ.\n' "$accent" "$reset"
+  printf '  %s03%s  Выберите модель и отправьте первый вопрос.\n' "$accent" "$reset"
+  commands
+}
+
+case "${1:-}" in
+  --preview)
+    [[ $# == 1 ]] || fail 'Используйте --preview отдельно.'
+    banner 'ПРЕДПРОСМОТР'
+    printf '\n  Пример установки. Изменения не вносятся.\n'
+    printf '\n  Подготовьте токен BotFather и Telegram ID администратора.\n'
+    for ((step=1; step<=${#phases[@]}; step++)); do stage "$step"; done
+    next_steps
+    exit 0 ;;
+  --help|-h)
+    printf '%s\n' 'AI-Chat  /  Личные чаты и модели в Telegram' '  sudo bash install.sh [--configure] [--revision ВЕТКА]' '  --configure  Изменить токен и список администраторов.' \
+      '  bash install.sh --preview    Пример без установки и без root' \
+      '  INSTALL_VERBOSE=1            Полный вывод установки пакетов' \
+      '  NO_COLOR=1                   Отключить цвет'
+    exit 0 ;;
+esac
+
+if [[ ${EUID} -ne 0 ]]; then echo 'Запустите sudo bash install.sh.' >&2; exit 1; fi
+[[ -d /run/systemd/system ]] || { echo 'Нужен сервер с работающим systemd.' >&2; exit 1; }
 exec 9>/var/lock/ai-chat-install.lock
-flock -n 9 || { echo 'Another AI Chat installation is running.' >&2; exit 1; }
+flock -n 9 || { echo 'Установка AI-Chat уже выполняется.' >&2; exit 1; }
 configure=0
 revision=${AI_CHAT_REVISION:-main}
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --configure) configure=1; shift ;;
-    --revision) revision=${2:?Missing revision}; shift 2 ;;
-    *) echo "Unknown option: $1" >&2; exit 1 ;;
+    --revision) revision=${2:?Укажите ветку или тег}; shift 2 ;;
+    *) echo "Неизвестный параметр. См. bash install.sh --help" >&2; exit 1 ;;
   esac
 done
-[[ $revision =~ ^[A-Za-z0-9._/-]+$ ]] || { echo 'Invalid revision' >&2; exit 1; }
-export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+[[ $revision =~ ^[A-Za-z0-9._/-]+$ ]] || { echo 'Некорректное имя ветки или тега' >&2; exit 1; }
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
 app=/opt/ai-chat
 data=/var/lib/ai-chat
 unit=/etc/systemd/system/ai-chat.service
+mode='УСТАНОВКА'
+[[ ! -f "$unit" ]] || mode='ОБНОВЛЕНИЕ'
+banner "$mode"
 stage=$(mktemp -d /tmp/ai-chat-install.XXXXXX)
 mutated=0
 was_active=0
 snapshot=
+new_env=
+env_switched=0
 rollback() {
   code=$?
   trap - ERR
+  if (( BASH_SUBSHELL )); then exit "$code"; fi
   if (( mutated )); then
     systemctl stop ai-chat.service 2>/dev/null || true
+    if (( env_switched )); then
+      if [[ -L "$app/.venv" ]]; then rm -f -- "$app/.venv"; fi
+      if [[ -e "$app/.venv.previous-$$" || -L "$app/.venv.previous-$$" ]]; then
+        mv -T -- "$app/.venv.previous-$$" "$app/.venv"
+      fi
+    fi
     for file in main.py README.md config.json requirements.txt install.sh LICENSE; do
       if [[ -f "$stage/previous/$file" ]]; then cp -p "$stage/previous/$file" "$app/$file"; else rm -f "$app/$file"; fi
     done
     if [[ -f "$stage/previous/service" ]]; then cp -p "$stage/previous/service" "$unit"; else rm -f "$unit"; fi
     # Restore the consistent pre-upgrade SQLite snapshot before starting old code.
-    if [[ -n "$snapshot" && -f "$snapshot/bot.db" ]]; then
+    if [[ -n "$snapshot" && -f "$snapshot/.complete" && -f "$snapshot/bot.db" ]]; then
       rm -f "$data/bot.db-wal" "$data/bot.db-shm"
       cp -p "$snapshot/bot.db" "$data/bot.db"
     fi
-    for file in secret.key settings.json; do
-      [[ ! -f "$snapshot/$file" ]] || cp -p "$snapshot/$file" "$data/$file"
-    done
+    if [[ -n "$snapshot" && -f "$snapshot/.complete" ]]; then
+      for file in secret.key settings.json; do
+        [[ ! -f "$snapshot/$file" ]] || cp -p "$snapshot/$file" "$data/$file"
+      done
+    fi
     systemctl daemon-reload
     (( ! was_active )) || systemctl start ai-chat.service || true
     for service in tg-ai-cabinet telegram-ai-cabinet telegram-ai-bot; do
       [[ ! -f "$stage/$service.active" ]] || systemctl start "$service.service" || true
     done
   fi
-  echo "Installation failed. Previous files restored when available. Snapshot: ${snapshot:-not needed}." >&2
+  printf '\n  ×  Установка AI-Chat прервана. Проверьте сообщения выше.\n' >&2
+  if [[ -n $snapshot && -f "$snapshot/bot.db" ]]; then printf '     Снимок базы   %s\n' "$snapshot" >&2; fi
   exit "$code"
 }
 trap rollback ERR
-trap 'rm -rf "$stage"' EXIT
-section '1/5 · Системные зависимости'
-apt-get update -qq
-apt-get install -y -qq python3 python3-venv curl ca-certificates fonts-dejavu-core
+cleanup() {
+  rm -rf -- "$stage"
+  if [[ -n $new_env && ! "$app/.venv" -ef "$new_env" ]]; then rm -rf -- "$new_env"; fi
+}
+trap cleanup EXIT
+stage 1
+task 'Обновление списка пакетов' apt-get update
+task 'Установка зависимостей' apt-get install -y python3 python3-venv curl ca-certificates fonts-dejavu-core
 python3 -c 'import sys; assert sys.version_info >= (3,10), "Python 3.10+ required"'
-section '2/5 · Загрузка проекта'
-curl -fLsS --retry 3 "https://codeload.github.com/wseinsshop-alt/AI-Chat/tar.gz/$revision" -o "$stage/source.tar.gz"
+stage 2
+task 'Загрузка архива с GitHub' curl -fLsS --retry 3 "https://codeload.github.com/wseinsshop-alt/AI-Chat/tar.gz/$revision" -o "$stage/source.tar.gz"
 mkdir "$stage/source" "$stage/previous"
 tar -xzf "$stage/source.tar.gz" --strip-components=1 -C "$stage/source"
 python3 - "$stage/source" <<'PY'
@@ -113,10 +199,11 @@ for file in main.py README.md config.json requirements.txt install.sh LICENSE; d
   [[ ! -f "$app/$file" ]] || cp -p "$app/$file" "$stage/previous/$file"
 done
 [[ ! -f "$unit" ]] || cp -p "$unit" "$stage/previous/service"
-section '3/5 · Подготовка Python'
-python3 -m venv "$app/.venv"
-"$app/.venv/bin/python" -m pip install --quiet -r "$stage/source/requirements.txt"
-"$app/.venv/bin/python" -c 'import telebot,requests,cryptography,PIL,reportlab,pypdf,docx,openpyxl'
+stage 3
+new_env=$(mktemp -d "$app/venv.XXXXXXXX")
+python3 -m venv "$new_env"
+task 'Установка библиотек Python' "$new_env/bin/python" -m pip install --disable-pip-version-check -r "$stage/source/requirements.txt"
+"$new_env/bin/python" -c 'import telebot,requests,cryptography,PIL,reportlab,pypdf,docx,openpyxl,pptx'
 # Reuse the existing external credentials, including the previous cabinet install.
 python3 - "$data" <<'PY'
 import json,sys
@@ -140,15 +227,20 @@ systemctl is-active --quiet ai-chat.service && was_active=1 || true
 for service in tg-ai-cabinet telegram-ai-cabinet telegram-ai-bot; do
   systemctl is-active --quiet "$service.service" && touch "$stage/$service.active" || true
 done
-section '4/5 · Настройка бота и резервная копия'
+stage 4
+if [[ -f "$data/settings.json" && $configure == 0 ]]; then
+  printf '         ›  Используются сохранённые настройки Telegram.\n'
+else
+  printf '         ›  Подготовьте токен BotFather и Telegram ID. Ввод токена скрыт.\n'
+fi
 # Prepare credentials in staging so a cancelled setup leaves a running bot untouched.
 if (( configure )) || [[ ! -f "$data/settings.json" ]]; then
   mkdir -p "$stage/setup"
   [[ ! -f "$data/settings.json" ]] || cp "$data/settings.json" "$stage/setup/settings.json"
-  AI_CHAT_DATA_DIR="$stage/setup" "$app/.venv/bin/python" "$stage/source/main.py" --setup </dev/tty
+  AI_CHAT_DATA_DIR="$stage/setup" "$new_env/bin/python" "$stage/source/main.py" --setup </dev/tty
 fi
 mutated=1
-systemctl stop ai-chat.service 2>/dev/null || true
+if (( was_active )); then systemctl stop ai-chat.service; fi
 for service in tg-ai-cabinet telegram-ai-cabinet telegram-ai-bot; do
   [[ ! -f "$stage/$service.active" ]] || systemctl stop "$service.service"
 done
@@ -162,18 +254,24 @@ data,snapshot=map(Path,sys.argv[1:])
 for name in ('secret.key','settings.json'):
     if (data/name).exists(): shutil.copy2(data/name,snapshot/name)
 if (data/'bot.db').exists():
-    with closing(sqlite3.connect(data/'bot.db')) as src, closing(sqlite3.connect(snapshot/'bot.db')) as dst: src.backup(dst)
+    with closing(sqlite3.connect(data/'bot.db')) as src, closing(sqlite3.connect(snapshot/'bot.db.partial')) as dst:
+        src.backup(dst)
+    (snapshot/'bot.db.partial').replace(snapshot/'bot.db')
 else:
     old=Path('/opt/tg-ai-cabinet/data')
     if (old/'bot.db').exists() and (old/'secret.key').exists():
         with closing(sqlite3.connect(old/'bot.db')) as src, closing(sqlite3.connect(data/'bot.db')) as dst: src.backup(dst)
         shutil.copy2(old/'secret.key',data/'secret.key')
 PY
-if [[ -f "$stage/setup/settings.json" ]]; then cp "$stage/setup/settings.json" "$data/settings.json"; fi
+touch "$snapshot/.complete"
+if [[ -f "$stage/setup/settings.json" ]]; then
+  install -m 600 "$stage/setup/settings.json" "$data/.settings-new"
+  mv -f "$data/.settings-new" "$data/settings.json"
+fi
 for file in main.py README.md requirements.txt install.sh LICENSE; do cp "$stage/source/$file" "$app/$file"; done
 # Preserve local behavior/price settings on updates.
 [[ -f "$app/config.json" ]] || cp "$stage/source/config.json" "$app/config.json"
-speech_backend=$(AI_CHAT_DATA_DIR="$data" PYTHONDONTWRITEBYTECODE=1 "$app/.venv/bin/python" - "$app" <<'PY'
+speech_backend=$(AI_CHAT_DATA_DIR="$data" PYTHONDONTWRITEBYTECODE=1 "$new_env/bin/python" - "$app" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import main
@@ -183,8 +281,14 @@ print(config['transcription_backend'])
 PY
 )
 if [[ "$speech_backend" != api ]]; then
-  AI_CHAT_DATA_DIR="$data" "$app/.venv/bin/python" "$app/main.py" --prepare-speech
+  printf '         ›  Подготовка модели распознавания речи…\n'
+  AI_CHAT_DATA_DIR="$data" "$new_env/bin/python" "$app/main.py" --prepare-speech
 fi
+if [[ -e "$app/.venv" || -L "$app/.venv" ]]; then
+  mv -T -- "$app/.venv" "$app/.venv.previous-$$"
+fi
+env_switched=1
+ln -s -- "$new_env" "$app/.venv"
 cat > "$unit" <<'SERVICE'
 [Unit]
 Description=AI Chat Telegram Bot
@@ -204,16 +308,28 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 SERVICE
-section '5/5 · Запуск службы'
+stage 5
 systemctl daemon-reload
 systemctl enable ai-chat.service >/dev/null
 systemctl restart ai-chat.service
 sleep 5
 systemctl is-active --quiet ai-chat.service
-[[ $(systemctl show ai-chat.service -p NRestarts --value) == 0 ]] || { echo 'Bot restarted during startup.' >&2; false; }
+[[ $(systemctl show ai-chat.service -p NRestarts --value) == 0 ]] || { echo 'При запуске бот перезапустился.' >&2; false; }
 for service in tg-ai-cabinet telegram-ai-cabinet telegram-ai-bot; do
   [[ ! -f "$stage/$service.active" ]] || systemctl disable "$service.service" 2>/dev/null || true
 done
 trap - ERR
-show_result ai-chat.service "$snapshot"
-exit 0
+# Retire only environments previously built by this installer.
+if [[ -L "$app/.venv.previous-$$" ]]; then
+  previous=$(readlink "$app/.venv.previous-$$")
+  if [[ $previous =~ ^/opt/ai-chat/venv\.[A-Za-z0-9]{8}$ && $previous != "$new_env" ]]; then
+    rm -rf -- "$previous"
+    rm -f -- "$app/.venv.previous-$$"
+  fi
+fi
+printf '\n  %s✓%s  AI-Chat  ·  служба ai-chat запущена\n' "$green" "$reset"
+printf '     Данные   %s\n' "$data"
+if [[ -f "$snapshot/bot.db" ]]; then
+  printf '     Снимок   %s\n' "$snapshot"
+fi
+next_steps
