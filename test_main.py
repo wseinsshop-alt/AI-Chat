@@ -11,6 +11,20 @@ from main import AIChat, ProviderQuotaError, configuration, provider_token_count
 
 
 class ChatRegressionTests(unittest.TestCase):
+    def test_model_rates(self):
+        rates = {}
+        chat = SimpleNamespace(cfg={'prices': rates})
+        panel = {'url': 'https://example.org'}
+        def cost():
+            return AIChat.price(chat, panel, 'model', 1000000, 0)
+        self.assertIsNone(cost())
+        rates['model'] = {'input': '2.5', 'output': 0}
+        self.assertEqual(cost(), 2.5)
+        for value in (True, 'NaN', 'inf', -1, None, [], 10**400):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'prices'):
+                rates['https://example.org|model'] = {'input': 1, 'output': value}
+                cost()
+
     def test_paths_and_start_links(self):
         self.assertEqual(telegram_command('/etc/nginx/nginx.conf вопрос'), ('', ''))
         self.assertEqual(telegram_command('\u200b /START@Example_bot invite'), ('/start', 'invite'))

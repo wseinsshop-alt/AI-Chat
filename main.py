@@ -70,6 +70,18 @@ def day() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
+def checked_price(value, setting):
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        number = float(value)
+        if math.isfinite(number) and number >= 0:
+            return number
+    except (ValueError, TypeError, OverflowError):
+        pass
+    raise ValueError(f'Некорректный тариф в {setting}. Укажите конечное число от нуля.') from None
+
+
 def telegram_command(text):
     value = re.sub(r'^[\s\u200b\u200e\u200f\ufeff]+', '', str(text or ''))
     if not value.startswith('/'):
@@ -1461,10 +1473,17 @@ class AIChat:
             c.execute('DELETE FROM reservations WHERE id=?', (rid,))
 
     def price(self, panel, model, incoming, outgoing):
-        price = self.cfg['prices'].get(panel['url'] + '|' + model, self.cfg['prices'].get(model))
-        if not price:
+        rates = self.cfg['prices']
+        if not isinstance(rates, dict):
+            raise ValueError('В prices нужен словарь тарифов.')
+        price = rates.get(panel['url'] + '|' + model, rates.get(model))
+        if price is None:
             return None
-        return (incoming * float(price['input']) + outgoing * float(price['output'])) / 1000000
+        if not isinstance(price, dict):
+            raise ValueError('В prices укажите input и output для модели.')
+        input_rate = checked_price(price.get('input'), 'prices.input')
+        output_rate = checked_price(price.get('output'), 'prices.output')
+        return checked_price((incoming * input_rate + outgoing * output_rate) / 1000000, 'prices')
 
     def launch(self, uid, function):
         with self.lock:
@@ -1578,9 +1597,7 @@ class AIChat:
         rates = self.cfg.get('image_prices', {})
         cost = rates.get(panel['url'] + '|' + model, rates.get(model)) if isinstance(rates, dict) else None
         if cost is not None:
-            cost = float(cost)
-            if not math.isfinite(cost) or cost < 0:
-                raise ValueError('Некорректная цена изображения в image_prices.')
+            cost = checked_price(cost, 'image_prices')
         estimate = len(prompt.encode()) + int(self.cfg['max_output_tokens'])
         rid = self.reserve(uid, model, estimate, cost)
         started, response, usage = False, None, None
@@ -1963,7 +1980,10 @@ class AIChat:
         obj = message.voice or message.audio
         seconds = getattr(obj, 'duration', 0) or 60
         rate = self.cfg['transcription_usd_per_minute']
-        cost = seconds / 60 * float(rate) if rate is not None else None
+        cost = None
+        if rate is not None:
+            key = 'transcription_usd_per_minute'
+            cost = checked_price(seconds / 60 * checked_price(rate, key), key)
         model = self.cfg['transcription_model']
         rid = self.reserve(uid, model, 0, cost)
         started = False
