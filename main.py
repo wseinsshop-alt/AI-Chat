@@ -2923,11 +2923,13 @@ class AIChat:
             self.charge(r['owner'], r['id'], 'interrupted', 'unknown', r['tokens'], 0, r['cost'], True)
         threading.Thread(target=self.maintenance, daemon=True).start()
         try:
-            self.bot.set_my_commands([types.BotCommand('start', 'Открыть чат')])
             try:
+                self.bot.set_my_commands([types.BotCommand('start', 'Открыть чат')])
                 self.bot.set_chat_menu_button(menu_button=types.MenuButtonCommands())
-            except Exception:
-                pass
+            except (requests.RequestException, telebot.apihelper.ApiException) as exc:
+                if getattr(exc, 'error_code', None) == 401:
+                    raise
+                print('Меню Telegram не обновлено. Команда /start доступна вручную.', flush=True)
             print('AI Chat запущен. Секретные ключи и сообщения не записываются в журнал.', flush=True)
             self.bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30, allowed_updates=['message', 'callback_query'])
         finally:

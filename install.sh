@@ -182,7 +182,7 @@ trap cleanup EXIT
 stage 1
 task 'Обновление списка пакетов' apt-get update
 task 'Установка зависимостей' apt-get install -y python3 python3-venv curl ca-certificates fonts-dejavu-core
-python3 -c 'import sys; assert sys.version_info >= (3,10), "Python 3.10+ required"'
+python3 -c 'import ssl, sqlite3, sys; sys.exit(0 if sys.version_info >= (3,10) else "Python 3.10+ required")'
 stage 2
 task 'Загрузка архива с GitHub' curl -fLsS --retry 3 "https://codeload.github.com/wseinsshop-alt/AI-Chat/tar.gz/$revision" -o "$stage/source.tar.gz"
 mkdir "$stage/source" "$stage/previous"

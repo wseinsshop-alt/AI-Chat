@@ -11,6 +11,16 @@ from main import AIChat, ProviderQuotaError, configuration, provider_token_count
 
 
 class ChatRegressionTests(unittest.TestCase):
+    def test_menu_network_failure_does_not_stop_polling(self):
+        import requests
+        chat = Mock()
+        chat.store.rows.return_value = []
+        chat.jobs = {}
+        chat.bot.set_my_commands.side_effect = requests.Timeout()
+        with patch('main.threading.Thread'), patch('builtins.print'):
+            AIChat.run(chat)
+        chat.bot.infinity_polling.assert_called_once()
+
     def test_model_rates(self):
         rates = {}
         chat = SimpleNamespace(cfg={'prices': rates})
