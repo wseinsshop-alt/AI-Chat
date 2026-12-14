@@ -426,16 +426,27 @@ class Store:
     def automatic_backup(self, hours=24, keep=7, force=False):
         folder = self.data / 'backups'
         folder.mkdir(exist_ok=True)
-        files = sorted(folder.glob('*.enc'))
-        if not force and files and now() - files[-1].stat().st_mtime < hours * 3600:
+        files = sorted((file for file in folder.glob('*.enc')
+                        if re.fullmatch(r'[0-9]{8}-[0-9]{6}-(?:[a-f0-9]{4}|[a-f0-9]{16})\.enc', file.name)
+                        and file.is_file() and not file.is_symlink()),
+                       key=lambda file: file.stat().st_mtime_ns)
+        if not force and files and 0 <= now() - files[-1].stat().st_mtime < hours * 3600:
             return
-        target = folder / (datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(2) + '.enc')
+        target = folder / (datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(8) + '.enc')
         temp = target.with_suffix('.tmp')
-        temp.write_bytes(self.backup())
-        os.chmod(temp, 0o600)
-        os.replace(temp, target)
-        for old in sorted(folder.glob('*.enc'))[:-max(1, keep)]:
-            old.unlink()
+        blob = self.backup()
+        fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(blob)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+        for old in files[:max(0, len(files)+1-max(1,keep))]:
+            old.unlink(missing_ok=True)
+        return target
 
 
 class ProviderQuotaError(ValueError):
@@ -1485,21 +1496,26 @@ class AIChat:
         rid = secrets.token_hex(12)
         with self.store.db() as c:
             c.execute('BEGIN IMMEDIATE')
-            spent = c.execute('SELECT COALESCE(SUM(input_tokens+output_tokens),0),COALESCE(SUM(cost),0) FROM usage WHERE owner=? AND day=?', (uid, day())).fetchone()
-            reserved = c.execute('SELECT COALESCE(SUM(tokens),0),COALESCE(SUM(cost),0) FROM reservations WHERE owner=? AND day=?', (uid, day())).fetchone()
+            billing_day = day()
+            spent = c.execute('SELECT COALESCE(SUM(input_tokens+output_tokens),0),COALESCE(SUM(cost),0) FROM usage WHERE owner=? AND day=?', (uid, billing_day)).fetchone()
+            reserved = c.execute('SELECT COALESCE(SUM(tokens),0),COALESCE(SUM(cost),0) FROM reservations WHERE owner=? AND day=?', (uid, billing_day)).fetchone()
             if token_limit and spent[0] + reserved[0] + tokens > token_limit:
                 raise ValueError('Достигнут дневной лимит токенов. Уменьши историю, ответ или измени лимит.')
             if usd_limit and spent[1] + reserved[1] + (estimated_cost or 0) > usd_limit:
                 raise ValueError('Недостаточно дневного USD-лимита для этого запроса.')
-            c.execute('INSERT INTO reservations VALUES(?,?,?,?,?)', (rid, uid, day(), tokens, estimated_cost))
+            c.execute('INSERT INTO reservations VALUES(?,?,?,?,?)', (rid, uid, billing_day, tokens, estimated_cost))
         return rid
 
     def charge(self, uid, rid, kind, model, incoming, outgoing, cost, estimated):
         with self.store.db() as c:
+            c.execute('BEGIN IMMEDIATE')
             reservation = c.execute('SELECT day FROM reservations WHERE id=? AND owner=?', (rid, uid)).fetchone()
+            if reservation is None:
+                return False
             c.execute('INSERT INTO usage(owner,day,kind,model,input_tokens,output_tokens,cost,estimated,created) VALUES(?,?,?,?,?,?,?,?,?)',
-                      (uid, reservation['day'] if reservation else day(), kind, model, incoming, outgoing, cost, int(estimated), now()))
-            c.execute('DELETE FROM reservations WHERE id=?', (rid,))
+                      (uid, reservation['day'], kind, model, incoming, outgoing, cost, int(estimated), now()))
+            c.execute('DELETE FROM reservations WHERE id=? AND owner=?', (rid, uid))
+            return True
 
     def price(self, panel, model, incoming, outgoing):
         rates = self.cfg['prices']

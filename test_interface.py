@@ -10,6 +10,26 @@ from main import AIChat, DEFAULTS, Job, SHORTCUTS
 
 
 class InterfaceTests(unittest.TestCase):
+    def test_usage_charged_once_for_reservation_owner(self):
+        self.store.write("INSERT INTO reservations VALUES('ticket',1,'2026-01-02',10,1.0)")
+        def charge(uid):
+            return self.app.charge(uid,'ticket','chat','demo',6,3,0.2,False)
+        self.assertFalse(charge(2))
+        self.assertTrue(charge(1))
+        self.assertFalse(charge(1))
+        self.assertEqual(self.store.rows('SELECT owner,day FROM usage'),[dict(owner=1,day='2026-01-02')])
+
+    def test_backup_retention_keeps_newest_and_manual_files(self):
+        folder=self.store.data/'backups'
+        folder.mkdir(exist_ok=True)
+        manual=folder/'private.enc'
+        manual.write_bytes(b'owner file')
+        previous=self.store.automatic_backup(keep=1,force=True)
+        newest=self.store.automatic_backup(keep=1,force=True)
+        self.assertFalse(previous.exists())
+        self.assertTrue(self.store.decode_backup(newest.read_bytes()))
+        self.assertTrue(manual.exists())
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
