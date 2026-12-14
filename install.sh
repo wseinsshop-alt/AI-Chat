@@ -236,7 +236,7 @@ done
 stage 3
 new_env=$(mktemp -d "$app/venv.XXXXXXXX")
 python3 -m venv "$new_env"
-task 'Установка библиотек Python' "$new_env/bin/python" -m pip install --disable-pip-version-check -r "$stage/source/requirements.txt"
+task 'Установка библиотек Python' "$new_env/bin/python" -m pip install --no-cache-dir --disable-pip-version-check -r "$stage/source/requirements.txt"
 "$new_env/bin/python" -c 'import telebot,requests,cryptography,PIL,reportlab,pypdf,docx,openpyxl,pptx'
 # Reuse the existing external credentials, including the previous cabinet install.
 python3 - "$data" <<'PY'

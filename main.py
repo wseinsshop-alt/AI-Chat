@@ -224,6 +224,8 @@ class Store:
         with self.db() as c:
             migrate_subscriptions = not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscriptions'").fetchone()
             c.executescript(SCHEMA)
+            c.execute('CREATE INDEX IF NOT EXISTS messages_by_chat ON messages(chat,id)')
+            c.execute('CREATE INDEX IF NOT EXISTS usage_by_day ON usage(owner,day)')
             if migrate_subscriptions:
                 c.execute('INSERT OR IGNORE INTO subscriptions(id) SELECT id FROM users')
                 c.execute('INSERT OR IGNORE INTO subscriptions(id) SELECT id FROM admitted')
@@ -236,7 +238,7 @@ class Store:
                 if field_name not in [r['name'] for r in c.execute('PRAGMA table_info(' + table + ')')]:
                     c.execute(f'ALTER TABLE {table} ADD COLUMN {field_name} {definition}')
             if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history'").fetchone():
-                for row in c.execute('SELECT * FROM history').fetchall():
+                for row in c.execute('SELECT * FROM history'):
                     panel = c.execute('SELECT * FROM panels WHERE id=? AND owner=?', (row['panel'], row['owner'])).fetchone()
                     if not panel:
                         continue
@@ -265,8 +267,9 @@ class Store:
             return [dict(r) for r in c.execute(sql, args)]
 
     def one(self, sql, args=()):
-        found = self.rows(sql, args)
-        return found[0] if found else None
+        with self.db() as c:
+            row = c.execute(sql, args).fetchone()
+            return dict(row) if row is not None else None
 
     def write(self, sql, args=()):
         with self.db() as c:
@@ -357,12 +360,20 @@ class Store:
             c.execute('DELETE FROM messages WHERE chat=? AND id NOT IN (SELECT id FROM messages WHERE chat=? ORDER BY id DESC LIMIT 100)', (cid, cid))
 
     def backup(self):
-        with self.db() as c:
-            c.execute('BEGIN')
-            payload = {'version': 5, 'created': now()}
-            for table in self.TABLES:
-                payload[table] = [dict(r) for r in c.execute('SELECT * FROM ' + table)]
-        return self.cipher.encrypt(json.dumps(payload, ensure_ascii=False).encode())
+        # Keep the existing encrypted JSON format, without a second copy of all rows.
+        with io.BytesIO() as data:
+            with self.db() as c:
+                c.execute('BEGIN')
+                data.write(b'{"version":5,"created":' + str(now()).encode())
+                for table in self.TABLES:
+                    data.write(b',"' + table.encode() + b'":[')
+                    for i, row in enumerate(c.execute('SELECT * FROM ' + table)):
+                        if i:
+                            data.write(b',')
+                        data.write(json.dumps(dict(row), ensure_ascii=False, separators=(',', ':')).encode())
+                    data.write(b']')
+                data.write(b'}')
+            return self.cipher.encrypt(data.getvalue())
 
     def decode_backup(self, blob):
         payload = json.loads(self.cipher.decrypt(blob))
@@ -1474,8 +1485,8 @@ class AIChat:
                            [choice('Подробный', 'detailed'), btn('‹ Настройки', 'settings')]))
 
     def usage(self, uid):
-        stats = self.store.one('SELECT COUNT(*) AS requests,COALESCE(SUM(input_tokens+output_tokens),0) AS tokens,COALESCE(SUM(cost),0) AS cost,COALESCE(SUM(estimated),0) AS estimates FROM usage WHERE owner=? AND day=?', (uid, day()))
-        unknown = self.store.one('SELECT COUNT(*) AS n FROM usage WHERE owner=? AND day=? AND cost IS NULL', (uid, day()))['n']
+        stats = self.store.one('SELECT COUNT(*) AS requests,COALESCE(SUM(input_tokens+output_tokens),0) AS tokens,COALESCE(SUM(cost),0) AS cost,COALESCE(SUM(estimated),0) AS estimates, COUNT(*)-COUNT(cost) AS unknown FROM usage WHERE owner=? AND day=?', (uid, day()))
+        unknown = stats['unknown']
         u = self.store.user(uid)
         token_limit = u['daily_tokens'] if u['daily_tokens'] is not None else self.cfg['daily_tokens']
         usd_limit = u['daily_usd'] if u['daily_usd'] is not None else self.cfg['daily_usd']

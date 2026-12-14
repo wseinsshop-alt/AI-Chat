@@ -30,6 +30,14 @@ class InterfaceTests(unittest.TestCase):
         self.assertTrue(self.store.decode_backup(newest.read_bytes()))
         self.assertTrue(manual.exists())
 
+    def test_backup_matches_all_tables_with_unicode(self):
+        self.connect()
+        self.store.write("UPDATE panels SET token=?", (self.store.cipher.encrypt(b"mock").decode(),))
+        self.store.write("UPDATE panels SET name=? WHERE owner=1", ('Чат "✨"\nтест',))
+        payload = self.store.decode_backup(self.store.backup())
+        for table in self.store.TABLES:
+            self.assertEqual(payload[table], self.store.rows('SELECT * FROM ' + table))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
