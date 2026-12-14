@@ -13,41 +13,74 @@ if [[ -t 1 && -t 2 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
 fi
 
 phases=(
-  'Системные пакеты'
-  'Загрузка и проверка проекта'
+  'Подготовка VPS'
+  'Проверка кода'
   'Окружение Python'
-  'Настройки бота и снимок базы'
+  'Настройки и данные'
   'Запуск AI-Chat'
 )
+hints=(
+  'Пакеты и шрифты'
+  'Архив с GitHub'
+  'Библиотеки бота'
+  'Доступ и снимок базы'
+  'Служба systemd'
+)
+
+# Keep the installer self-contained for downloads and SSH sessions.
+ui_width=${COLUMNS:-}
+if [[ -z $ui_width && -t 1 ]] && ui_size=$(stty size 2>/dev/null <&1); then
+  ui_width=${ui_size##* }
+fi
+if [[ $ui_width =~ ^[0-9]{1,4}$ ]] && (( 10#$ui_width > 0 )); then
+  ui_width=$((10#$ui_width))
+else
+  ui_width=80
+fi
 
 banner() {
-  local width=${COLUMNS:-} size
-  if [[ -z $width && -t 0 ]] && size=$(stty size 2>/dev/null); then width=${size##* }; fi
-  width=${width:-80}
   printf '\n'
-  if [[ $width =~ ^[0-9]{1,3}$ ]] && (( 10#$width >= 32 )); then
+  if (( ui_width >= 60 )); then
     printf '  %s%s %s%s%s\n' "$accent" '▄▀▀▄ ▀█▀' "$second" '▄▀▀▀ █  █ ▄▀▀▄ ▀▀█▀▀' "$reset"
     printf '  %s%s %s%s%s\n' "$accent" '█▄▄█  █ ' "$second" '█    █▀▀█ █▄▄█   █' "$reset"
     printf '  %s%s %s%s%s\n' "$accent" '█  █ ▄█▄' "$second" '▀▄▄▄ █  █ █  █   █' "$reset"
-    printf '\n'
+    printf '  %s%s%s   /   %s\n' "$bold" 'AI-Chat' "$reset" 'Ассистент в Telegram'
+    printf '  %s%s%s   ·   %s\n' "$second" "$1" "$reset" 'Python 3.10+  ·  Debian / Ubuntu'
+  else
+    printf '  %s%s%s' "$accent" 'AI-Chat' "$reset"
+    if (( ui_width < 32 )); then printf '\n  '; else printf '  ·  '; fi
+    printf '%s%s%s\n' "$second" "$1" "$reset"
   fi
-  printf '  %sAI-Chat%s  /  Личные чаты и модели в Telegram\n' "$bold" "$reset"
-  printf '  %s%s%s  ·  Ubuntu 22.04+ или Debian 12+  /  Python 3.10+\n' "$second" "$1" "$reset"
 }
 
 section() {
-  printf '\n  %s◆%s  %s%s%s\n\n' "$accent" "$reset" "$bold" "$1" "$reset"
+  printf '\n  %s◆%s  %s%s%s\n' "$accent" "$reset" "$bold" "$1" "$reset"
+}
+
+# The preview is a plan. The progress bar is for the running installer only.
+preview_plan() {
+  local LC_ALL=C.UTF-8 i total=${#phases[@]}
+  section 'План установки'
+  for ((i=0; i<total; i++)); do
+    printf '  %s%02d/%02d%s  %s' "$accent" "$((i+1))" "$total" "$reset" "${phases[i]}"
+    if (( ui_width >= 60 )); then
+      printf '%*s%s│%s  %s' "$((22-${#phases[i]}))" '' "$second" "$reset" "${hints[i]}"
+    fi
+    printf '\n'
+  done
 }
 
 stage() {
-  local i total=${#phases[@]}
-  printf '\n  %s' "$accent"
-  for ((i=1; i<=total; i++)); do
-    if (( i < $1 )); then printf '━'
-    elif (( i == $1 )); then printf '●'
-    else printf '·'; fi
-  done
-  printf '%s  %02d/%02d  %s%s%s\n' "$reset" "$1" "$total" "$bold" "${phases[$1-1]}" "$reset"
+  local LC_ALL=C.UTF-8 i total=${#phases[@]}
+  printf '\n  %s%02d/%02d%s  %s%s%s' "$accent" "$1" "$total" "$reset" "$bold" "${phases[$1-1]}" "$reset"
+  if (( ui_width >= 48 )); then
+    printf '%*s%s' "$((22-${#phases[$1-1]}))" '' "$second"
+    for ((i=1; i<=total; i++)); do
+      if (( i <= $1 )); then printf '━━'; else printf '┄┄'; fi
+    done
+    printf '%s' "$reset"
+  fi
+  printf '\n'
 }
 
 fail() {
@@ -59,7 +92,7 @@ fail() {
 task() {
   local label=$1 log code started=$SECONDS
   shift
-  printf '         %s›%s  %s\n' "$second" "$reset" "$label"
+  printf '    %s›%s  %s\n' "$second" "$reset" "$label"
   if [[ ${INSTALL_VERBOSE:-0} == 1 ]]; then
     "$@"
     return
@@ -68,7 +101,7 @@ task() {
   if "$@" >"$log" 2>&1; then
     rm -f -- "$log"
     if (( SECONDS - started >= 5 )); then
-      printf '         %s✓%s  %s с\n' "$green" "$reset" "$((SECONDS-started))"
+      printf '    %s✓%s  %s с\n' "$green" "$reset" "$((SECONDS-started))"
     fi
   else
     code=$?
@@ -81,15 +114,16 @@ task() {
 
 commands() {
   section 'Управление на VPS'
-  printf '  Статус    sudo systemctl status ai-chat --no-pager\n'
-  printf '  Журнал    sudo journalctl -u ai-chat -n 30 -f\n\n'
+  printf '  %s\n' 'sudo systemctl status ai-chat --no-pager' \
+    'sudo journalctl -u ai-chat -n 30 -f'
+  printf '\n'
 }
 
 next_steps() {
-  section 'Первый запуск в Telegram'
-  printf '  %s01%s  Отправьте боту /start в личном чате.\n' "$accent" "$reset"
-  printf '  %s02%s  Нажмите «Подключить провайдера» и пройдите три шага.\n' "$accent" "$reset"
-  printf '  %s03%s  Выберите модель и отправьте первый вопрос.\n' "$accent" "$reset"
+  section 'Первый запуск'
+  printf '  %s01%s  /start в Telegram\n' "$accent" "$reset"
+  printf '  %s02%s  Подключить провайдера\n' "$accent" "$reset"
+  printf '  %s03%s  Выберите модель.\n' "$accent" "$reset"
   commands
 }
 
@@ -97,9 +131,9 @@ case "${1:-}" in
   --preview)
     [[ $# == 1 ]] || fail 'Используйте --preview отдельно.'
     banner 'ПРЕДПРОСМОТР'
-    printf '\n  Пример установки. Изменения не вносятся.\n'
-    printf '\n  Подготовьте токен BotFather и Telegram ID администратора.\n'
-    for ((step=1; step<=${#phases[@]}; step++)); do stage "$step"; done
+    printf '  Без изменений на сервере.\n'
+    printf '\n  Токен от @BotFather\n  Telegram ID администратора\n'
+    preview_plan
     next_steps
     exit 0 ;;
   --help|-h)
