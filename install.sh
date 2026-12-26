@@ -123,7 +123,8 @@ next_steps() {
   section 'Первый запуск'
   printf '  %s01%s  /start в Telegram\n' "$accent" "$reset"
   printf '  %s02%s  Подключить провайдера\n' "$accent" "$reset"
-  printf '  %s03%s  Выберите модель.\n' "$accent" "$reset"
+  printf '  %s03%s  Адрес и ключ API\n' "$accent" "$reset"
+  printf '  %s04%s  Задайте вопрос\n' "$accent" "$reset"
   commands
 }
 
@@ -136,8 +137,19 @@ case "${1:-}" in
     preview_plan
     next_steps
     exit 0 ;;
+  --check)
+    [[ $# == 1 ]] || fail 'Используйте --check отдельно.'
+    [[ $EUID -eq 0 ]] || fail 'Для диагностики выполните sudo bash /opt/ai-chat/install.sh --check.'
+    [[ -x /opt/ai-chat/.venv/bin/python && -f /opt/ai-chat/main.py && -d /var/lib/ai-chat ]] ||
+      fail 'Установка AI-Chat на VPS не найдена. Сначала установите бота.'
+    AI_CHAT_DATA_DIR=/var/lib/ai-chat /opt/ai-chat/.venv/bin/python -B /opt/ai-chat/main.py --check
+    systemctl is-active --quiet ai-chat.service ||
+      fail 'Служба остановлена. Посмотрите журнал командой sudo journalctl -u ai-chat -n 40 --no-pager'
+    printf '  ✓  Служба ai-chat активна. Проверьте /start в Telegram.\n'
+    exit 0 ;;
   --help|-h)
     printf '%s\n' 'AI-Chat  /  Личные чаты и модели в Telegram' '  sudo bash install.sh [--configure] [--revision ВЕТКА]' '  --configure  Изменить токен и список администраторов.' \
+      '  sudo bash install.sh --check  Проверить службу и настройки без переустановки' \
       '  bash install.sh --preview    Пример без установки и без root' \
       '  INSTALL_VERBOSE=1            Полный вывод установки пакетов' \
       '  NO_COLOR=1                   Отключить цвет'

@@ -7,8 +7,13 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parent
 FILES = ("main.py", "requirements.txt", "README.md", "CONTRIBUTORS.md", "LICENSE",
-         "test_main.py", "test_interface.py")
-EXAMPLE = '{"telegram_token": "", "admin_ids": [], "data_dir": "./data"}\n'
+         "test_main.py", "test_interface.py", "docs/guide.md")
+EXAMPLE = '''{
+  "telegram_token": "",
+  "admin_ids": [],
+  "data_dir": "./data"
+}
+'''
 
 
 def build():

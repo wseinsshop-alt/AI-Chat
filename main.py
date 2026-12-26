@@ -144,24 +144,48 @@ def admin_ids(value):
     return result
 
 
-def configuration(setup=False):
+class ConfigurationError(ValueError):
+    """Only these curated startup messages are safe to show in a shared console."""
+
+
+def read_config(path, label):
+    try:
+        data = json.loads(path.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        raise ConfigurationError(f'Нет файла {label}. В Pterodactyl переименуйте config.example.json в config.json.') from None
+    except json.JSONDecodeError as error:
+        raise ConfigurationError(f'{label}, строка {error.lineno}, столбец {error.colno}. Проверьте кавычки, запятые и скобки.') from None
+    except UnicodeError:
+        raise ConfigurationError(f'Сохраните {label} в кодировке UTF-8.') from None
+    if not isinstance(data, dict):
+        raise ConfigurationError(f'{label} должен содержать один объект JSON в фигурных скобках.')
+    return data
+
+
+def configuration(setup=False, *, interactive=True):
     path = Path(os.environ.get('AI_CHAT_CONFIG', str(ROOT / 'config.json')))
-    cfg = DEFAULTS | json.loads(path.read_text(encoding='utf-8'))
+    cfg = DEFAULTS | read_config(path, 'config.json')
+    if not isinstance(cfg.get('data_dir', ''), str):
+        raise ConfigurationError('Поле data_dir должно содержать путь в кавычках, например "./data".')
     default_dir = (Path(os.environ['LOCALAPPDATA']) / 'AIChat' if os.name == 'nt'
                    else Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'ai-chat')
     data = Path(os.environ.get('AI_CHAT_DATA_DIR') or cfg.get('data_dir') or default_dir).expanduser().resolve()
     data.mkdir(parents=True, exist_ok=True)
     os.chmod(data, 0o700)
     saved = data / 'settings.json'
-    settings = json.loads(saved.read_text(encoding='utf-8')) if saved.exists() else {}
+    settings = read_config(saved, 'settings.json') if saved.exists() else {}
     cfg['telegram_token'] = os.environ.get('AI_CHAT_TOKEN') or settings.get('telegram_token') or cfg.get('telegram_token', '')
     admin_env = os.environ.get('AI_CHAT_ADMIN_IDS')
     cfg['admin_ids'] = admin_env or settings.get('admin_ids') or cfg.get('admin_ids', [])
     if not setup:
-        cfg['admin_ids'] = admin_ids(cfg['admin_ids'])
+        try:
+            cfg['admin_ids'] = admin_ids(cfg['admin_ids'])
+        except ValueError:
+            raise ConfigurationError('Проверьте admin_ids. Пример списка числовых Telegram ID — [123456789].') from None
     if setup or not cfg['telegram_token'] or not cfg['admin_ids']:
-        if not os.isatty(0):
-            raise ValueError('Сначала выполни python main.py --setup или задай AI_CHAT_TOKEN и AI_CHAT_ADMIN_IDS.')
+        if not interactive or not os.isatty(0) or (not setup and (ROOT / 'config.example.json').exists()):
+            raise ConfigurationError('Заполните telegram_token и admin_ids в config.json или задайте AI_CHAT_TOKEN '
+                                     'и AI_CHAT_ADMIN_IDS. При ручном запуске доступна команда python main.py --setup.')
         token = getpass.getpass('Токен Telegram (Enter — сохранить текущий): ').strip()
         if token:
             cfg['telegram_token'] = token
@@ -175,6 +199,8 @@ def configuration(setup=False):
         temporary.write_text(json.dumps({k: cfg[k] for k in ('telegram_token', 'admin_ids')}), encoding='utf-8')
         os.chmod(temporary, 0o600)
         temporary.replace(saved)
+    if not isinstance(cfg['telegram_token'], str):
+        raise ConfigurationError('Поле telegram_token должно содержать токен BotFather в двойных кавычках.')
     cfg['data_path'] = data
     return cfg
 
@@ -217,10 +243,13 @@ class Store:
         key = data / 'secret.key'
         if not key.exists():
             if self.path.exists():
-                raise ValueError('Нет secret.key. Восстанови ключ, прежде чем открывать существующую базу.')
+                raise ConfigurationError('Рядом с bot.db нет secret.key. Восстановите исходный ключ из копии данных.')
             key.write_bytes(Fernet.generate_key())
             os.chmod(key, 0o600)
-        self.cipher = Fernet(key.read_bytes().strip())
+        try:
+            self.cipher = Fernet(key.read_bytes().strip())
+        except ValueError:
+            raise ConfigurationError('Не удалось прочитать secret.key. Восстановите исходный ключ из копии данных.') from None
         with self.db() as c:
             migrate_subscriptions = not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscriptions'").fetchone()
             c.executescript(SCHEMA)
@@ -328,7 +357,7 @@ class Store:
     def chat(self, uid):
         panel = self.panel(uid)
         if not panel:
-            raise ValueError('Сначала добавь и выбери панель.')
+            raise ValueError('Сначала подключите провайдера через /start.')
         u = self.user(uid)
         chat = self.one('SELECT * FROM chats WHERE owner=? AND id=? AND panel=?',
                         (uid, u['current_chat'], panel['id']))
@@ -342,7 +371,7 @@ class Store:
     def new_chat(self, uid):
         p = self.panel(uid)
         if not p:
-            raise ValueError('Сначала выбери панель.')
+            raise ValueError('Сначала выберите провайдера.')
         cid = self.write('INSERT INTO chats(owner,panel,title,model,updated) VALUES(?,?,?,?,?)',
                          (uid, p['id'], 'Новый чат', self.preferred_model(uid, p), now()))
         self.write('UPDATE users SET current_chat=? WHERE id=?', (cid, uid))
@@ -484,6 +513,20 @@ class Store:
         return target
 
 
+def api_error(status):
+    hint = {
+        401: 'Ключ не принят. Скопируйте API-ключ целиком из кабинета провайдера.',
+        402: 'Проверьте баланс и квоту у провайдера.',
+        403: 'Проверьте права ключа и разрешения на использование API.',
+        404: 'Проверьте базовый адрес API и путь к модели в документации провайдера.',
+        429: 'Слишком много запросов. Подождите и проверьте лимиты провайдера.',
+    }.get(status)
+    if not hint:
+        hint = ('Сервис временно недоступен. Повторите попытку позже.' if status >= 500 else
+                'Проверьте адрес API, выбранную модель и поддержку этой функции.')
+    return f'HTTP {status} · {hint}'
+
+
 class ProviderQuotaError(ValueError):
     pass
 
@@ -518,8 +561,8 @@ class Provider:
                         pass
                 response.close()
                 if exhausted:
-                    raise ProviderQuotaError('Баланс или квота API-панели исчерпаны.')
-                raise ValueError(f'API: HTTP {response.status_code}. Проверь base URL, ключ, модель, поддержку функции и баланс.')
+                    raise ProviderQuotaError('Баланс или квота у провайдера исчерпаны.')
+                raise ValueError(api_error(status))
             # Keep the session alive until the response is consumed.
             response._ai_session = session
             return response
@@ -534,7 +577,7 @@ class Provider:
             try:
                 return json.loads(raw)
             except (ValueError,UnicodeError):
-                raise ValueError('Панель вернула не JSON. Проверь именно API base URL, а не адрес страницы чата.') from None
+                raise ValueError('Вместо JSON пришла веб-страница или текст. Скопируйте Base URL из документации API.') from None
         finally:
             r.close()
             r._ai_session.close()
@@ -543,7 +586,7 @@ class Provider:
         result = self.json('/models')
         found = result.get('data') if isinstance(result,dict) else None
         if not isinstance(found,list):
-            raise ValueError('API не вернул список моделей data. Проверь совместимость панели и API-адрес.')
+            raise ValueError('Провайдер не вернул список моделей. Проверьте адрес и поддержку запроса GET /models.')
         unique = {}
         for m in found:
             if isinstance(m,dict) and isinstance(m.get('id'),str) and m['id'].strip():
@@ -554,7 +597,7 @@ class Provider:
         found = self.model_records()
         result = [str(m['id']) for m in found if isinstance(m, dict) and 'id' in m]
         if not result:
-            raise ValueError('Панель вернула пустой список моделей.')
+            raise ValueError('Список моделей пуст. Проверьте права API-ключа.')
         return result
 
 
@@ -1141,7 +1184,7 @@ class AIChat:
         result = {}
         groups = {}
         for p in panels:
-            groups.setdefault(readable_name(p['name']) or 'Панель',[]).append(p)
+            groups.setdefault(readable_name(p['name']) or 'Провайдер',[]).append(p)
         for name, group in groups.items():
             group.sort(key=lambda p:p['id'])
             hosts = [urlsplit(p['url']).hostname or '' for p in group]
@@ -1159,7 +1202,7 @@ class AIChat:
 
     def select_model(self, uid, pid, model):
         if not self.store.panel(uid,pid):
-            raise ValueError('Доступ к этой панели отозван.')
+            raise ValueError('Доступ к этому провайдеру отозван.')
         if not model or len(model)>1000:
             raise ValueError('Неверное название модели.')
         u = self.store.user(uid)
@@ -1210,7 +1253,7 @@ class AIChat:
     @staticmethod
     def bottom(uid):
         board = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2,
-                                         input_field_placeholder='Задай вопрос или прикрепи файл')
+                                         input_field_placeholder='Задайте вопрос или прикрепите файл')
         board.add(*(types.KeyboardButton(label) for label in SHORTCUTS))
         return board
 
@@ -1259,7 +1302,8 @@ class AIChat:
         if not self.store.user(uid):
             allowed = uid in self.admins or not self.cfg['invite_only'] or self.store.one('SELECT id FROM admitted WHERE id=?',(uid,))
             if not allowed:
-                self.tell(uid,f'🔒 Доступ по приглашению. Твой Telegram ID: {uid}. Попроси администратора добавить тебя.')
+                self.tell(uid, f'🔒 Доступ по приглашению\n\nВаш Telegram ID — {uid}. '
+                              'Отправьте этот номер администратору бота. Когда он выдаст доступ, нажмите /start.')
                 return False
             self.store.write('INSERT INTO users(id,salt,hash,verified) VALUES(?,?,?,?)',(uid,'','',0))
         return True
@@ -1279,41 +1323,51 @@ class AIChat:
 
     def require_subscription(self, uid):
         if uid not in self.admins and not self.store.has_subscription(uid):
-            raise ValueError('Доступ к ИИ не активен. Открой «Мой доступ» и попроси администратора выдать или продлить подписку.')
+            raise ValueError('Доступ к ИИ не активен. Откройте «Мой доступ» и попросите администратора назначить или продлить срок.')
 
     def subscription_info(self, uid):
         self.card(uid, 'Мой доступ', self.subscription_label(uid) +
-                  f'\nТвой Telegram ID: {uid}\n\nДля выданной панели нужны и подписка, и разрешение администратора. Чаты личные, расход идёт с баланса владельца панели.',
+                  f'\nВаш Telegram ID — {uid}\n\nПопросите администратора назначить срок доступа и выбрать для вас провайдера. '
+                  'Запросы оплачивает владелец API-ключа.',
                   keyboard([btn('Проверить доступ', 'checkaccess'), btn('Настройки', 'settings')]))
 
     def verify_password(self, uid, text):
         raise ValueError('Вход по паролю отключён. Используй /start.')
 
-    def home(self, uid, start=False):
+    def home(self, uid, start=False, connected=False):
         self.states.pop(uid, None)
         if uid not in self.admins and not self.store.has_subscription(uid):
             return self.subscription_info(uid)
         panel = self.prepare_panel(uid)
         if not panel:
             if uid in self.admins:
-                return self.card(uid, 'Подключи первую модель',
-                    'Нужны адрес API и ключ провайдера. Подключение займёт три шага. '
-                    'После проверки я выберу модель для первого разговора.',
+                return self.card(uid, 'Подключите ИИ',
+                    'Telegram уже работает. Теперь выберите сервис, который будет отвечать на вопросы.\n\n'
+                    'У провайдера понадобятся два значения — адрес API и API-ключ. '
+                    'Токен от BotFather уже настроен.\n\n'
+                    'Для личного чата выдавать себе доступ не нужно.',
                     keyboard([btn('Подключить провайдера', 'addpanel', 'primary')],
+                             [btn('Где взять адрес и ключ?', 'providerhelp')],
                              [btn('Управление ботом', 'admin'), btn('Помощь', 'help')]))
-            return self.card(uid, 'Нет доступных моделей',
-                f'Отправь администратору свой Telegram ID — {uid}. Попроси открыть доступ к панели.',
+            return self.card(uid, 'Осталось открыть доступ к модели',
+                f'Ваш Telegram ID — {uid}. Срок доступа уже назначен.\n\n'
+                'Попросите администратора выбрать для вас провайдера. Затем нажмите «Проверить доступ».',
                 keyboard([btn('Проверить доступ', 'checkaccess'), btn('Мой доступ', 'subscription')]))
         chat = self.store.chat(uid)
         model = chat['model'] or self.store.preferred_model(uid, panel)
         if not model:
             return self.models(uid)
         label = self.model_label(model)
-        body = f"{self.compact_label(label, 60)}  ·  {panel['name']}"
+        body = f"Модель · {self.compact_label(label, 60)}\nПровайдер · {panel['name']}"
+        if connected:
+            body = '✓ Список моделей получен. Модель выбрана автоматически.\n\n' + body
         if start:
             with self.menu_lock:
                 self.menu_ids.pop(uid, None)
-            body += '\n\nНапиши вопрос, запиши голосовое или прикрепи файл с заданием.'
+            body += ('\n\nНапишите вопрос прямо в чат. Например, «Как устроена радуга? Объясни в двух предложениях».'
+                     '\n\nДругая модель — «🧠 Модели». Подсказки — /help.')
+            if connected:
+                body += '\nЗапросы оплачиваются по тарифу провайдера.'
             title = html.escape(readable_name(chat['title']) or 'Новый чат')
             self.bot.send_message(uid, f'<b>{title}</b>\n{html.escape(body)}',
                                   parse_mode='HTML', reply_markup=self.bottom(uid))
@@ -1336,20 +1390,114 @@ class AIChat:
             last = readable_name(message_text(history[-1]['content'])) or '[Вложение]'
             text += '\n\nПоследний ответ\n' + (last[:240] + '…' if len(last) > 240 else last)
         else:
-            text += '\n\nО чём поговорим? Напиши первое сообщение.'
+            text += '\n\nНапишите вопрос в поле сообщения.'
         self.card(uid, chat['title'], text, keyboard(
             [btn('Сменить модель', 'models'), btn('О чате', f"chatcfg:{chat['id']}")],
             [btn('‹ Чаты', 'chats'), btn('Меню', 'home')]))
 
     def help_menu(self, uid):
-        self.card(uid, 'Что можно отправить',
-            'Текст или голосовое\n«Объясни, как работает DNS, на простом примере»\n\n'
-            'Фото или документ с подписью\n«Найди ошибки и предложи исправления»\n\n'
-            'Задание для файла\n«Собери план занятий на неделю в XLSX»\n\n'
-            'Смена модели сохраняет историю. «Новый чат» начинает разговор с чистого листа. '
-            'Чтобы сбросить текущий шаг, отправь /start.',
-            keyboard([btn('Создать файл', 'formats'), btn('Нарисовать', 'imageprompt')],
+        if uid not in self.admins and not self.store.has_subscription(uid):
+            return self.subscription_info(uid)
+        if not self.prepare_panel(uid):
+            if uid not in self.admins:
+                return self.home(uid)
+            return self.provider_help(uid)
+        self.card(uid, 'Как пользоваться чатом',
+            'Напишите вопрос обычным сообщением или прикрепите документ с заданием. '
+            'Например, «Выпиши из файла даты и составь таблицу».\n\n'
+            '✚ Новый чат — начать другую тему.\n💬 Чаты — найти переписку и закрепить её через •••.\n'
+            '🧠 Модели — сменить модель с сохранением контекста.\n☰ Меню — файлы, изображения и настройки.\n\n'
+            '/start — вернуть кнопки    /id — узнать свой ID\n/cancel — выйти из текущего шага.',
+            keyboard([btn('Мои чаты', 'chats'), btn('Сменить модель', 'models')],
+                     [btn('Создать файл', 'formats'), btn('Нарисовать', 'imageprompt')],
                      [btn('‹ Меню', 'home')]))
+
+    def provider_help(self, uid):
+        self.card(uid, 'Что нужно для подключения',
+            'Провайдер — сервис, который предоставляет модели ИИ. Выберите сервис с API, совместимым с OpenAI.\n\n'
+            '1. В документации найдите Base URL — адрес, который обычно заканчивается на /v1.\n'
+            '2. В личном кабинете откройте API Keys и создайте ключ. Проверьте стоимость запросов.\n'
+            '3. Нажмите кнопку ниже. Бот спросит название, адрес и ключ по очереди.\n\n'
+            'Pterodactyl запускает бота. Ключ для ИИ выдаёт провайдер.',
+            keyboard([btn('Подключить провайдера', 'addpanel', 'primary')], [btn('‹ Назад', 'home')]))
+
+    def setup_prompt(self, uid, error=''):
+        """Render a retryable step. The draft never contains a credential."""
+        draft = self.states[uid]
+        step = draft['step']
+        rows = []
+        if step == 'panel_name':
+            title = '1 из 3  ·  Название'
+            body = 'Как назвать подключение в списке? Введите любое короткое имя или нажмите «Основной».'
+            rows.append([btn('Основной', 'defaultname', 'primary')])
+        elif step == 'panel_url':
+            title = '2 из 3  ·  Адрес API'
+            body = (f'Название · {draft["name"]}\n\nСкопируйте Base URL из документации провайдера. '
+                    'Пример формата — https://api.example.com/v1\n\n'
+                    'Пришлите только адрес. Окончание /models бот добавит сам.')
+            rows.append([btn('‹ Изменить название', 'addpanel')])
+        else:
+            title = '3 из 3  ·  Ключ API'
+            body = (f'Проверьте адрес получателя ключа\n{draft["url"]}\n\n'
+                    'Если адрес верный, отправьте API-ключ этого провайдера одним сообщением. '
+                    'Бот попробует удалить сообщение и запросит список моделей.\n\n'
+                    'Токен Telegram и пароль от хостинга здесь не нужны.')
+            rows.append([btn('‹ Изменить адрес', 'changeurl')])
+        rows.append([btn('Отмена', 'home')])
+        if error:
+            body = error + '\n\n' + body
+        self.card(uid, title, body, keyboard(*rows))
+
+    def provider_setup(self, uid, message):
+        draft = self.states[uid]
+        step = draft['step']
+        value = (message.text or '').strip()
+        if step == 'panel_name':
+            name = readable_name(value)
+            if not name or len(name) > 60 or '://' in name:
+                return self.setup_prompt(uid, 'Введите имя длиной от 1 до 60 символов. Адрес понадобится на следующем шаге.')
+            draft.update(step='panel_url', name=name)
+            return self.setup_prompt(uid)
+        if step == 'panel_url':
+            try:
+                url = normalize_url(value)
+                parts = urlsplit(url)
+                if (any(c.isspace() for c in value) or parts.hostname == 'api.example.com'
+                        or parts.path.endswith(('/models', '/chat/completions'))):
+                    raise ValueError
+                public_host(url)
+            except ValueError:
+                return self.setup_prompt(uid, 'Нужен собственный публичный HTTPS-адрес API без параметров, /models или /chat/completions.')
+            except OSError:
+                return self.setup_prompt(uid, 'Сервер не нашёл этот адрес. Проверьте домен и доступ к сети.')
+            draft.update(step='panel_token', url=url)
+            return self.setup_prompt(uid)
+
+        self.erase(message)
+        if not value or not value.isprintable() or ' ' in value or '://' in value or len(value) > 4096:
+            return self.setup_prompt(uid, 'Отправьте только ключ, без адреса, пробелов и слова Bearer.')
+        encrypted = self.store.cipher.encrypt(value.encode()).decode()
+        panel = {'url': draft['url'], 'token': encrypted}
+        try:
+            records = self.provider(panel).model_records()
+        except (requests.RequestException, OSError):
+            return self.setup_prompt(uid, 'Не удалось связаться с провайдером. Проверьте адрес. Ключ не сохранён.')
+        except ValueError as exc:
+            # Provider errors contain only our own hints, never server bodies or request headers.
+            return self.setup_prompt(uid, str(exc))
+        selected = universal_model(records)
+        if not selected:
+            return self.setup_prompt(uid, 'Нет доступных моделей для разговора. Проверьте права ключа или измените адрес.')
+        with self.store.db() as c:
+            pid = c.execute('INSERT INTO panels(owner,name,url,token,model) VALUES(?,?,?,?,?)',
+                            (uid, draft['name'], draft['url'], encrypted, selected)).lastrowid
+            c.execute('INSERT INTO panel_choices VALUES(?,?,?)', (uid, pid, selected))
+            c.execute('UPDATE users SET active=?,current_chat=NULL WHERE id=?', (pid, uid))
+        self.states.pop(uid, None)
+        self.catalog_cache[pid] = {'key': (draft['url'], encrypted), 'models': [m['id'] for m in records],
+                                   'expires': now() + 600}
+        self.cache.pop(uid, None)
+        self.home(uid, start=True, connected=True)
 
     def panels(self, uid, page=0):
         if uid not in self.admins:
@@ -1362,31 +1510,31 @@ class AIChat:
         choices = [btn('📚 '+self.compact_label(labels[p['id']]),f'panelcfg:{p["id"]}') for p in panels[page*6:page*6+6]]
         rows = [choices[i:i+2] for i in range(0,len(choices),2)]
         rows += self.page_nav(page,pages,'panelpage')
-        rows += [[btn('➕ Добавить панель','addpanel'),btn('‹ Управление','admin')]]
-        self.card(uid,f'📚 Панели · {page+1}/{pages}',
-                  'Нажми название для настройки. В разговоре выбирается только модель.' if panels else
-                  'Добавь первую панель: название, API-адрес и ключ.',keyboard(*rows))
+        rows += [[btn('Подключить провайдера','addpanel'),btn('‹ Управление','admin')]]
+        self.card(uid,f'Провайдеры · {page+1}/{pages}',
+                  'Выберите провайдера, чтобы проверить API или заменить ключ. Модель для чата можно сменить в «🧠 Модели».' if panels else
+                  'Подключите сервис ИИ. Вам понадобятся адрес API и ключ.',keyboard(*rows))
 
     def panel_settings(self, uid, pid):
         if uid not in self.admins:
-            raise ValueError('Управление панелями доступно только администратору.')
+            raise ValueError('Подключать провайдеров может только администратор.')
         p = self.store.panel(uid, pid)
         if not p:
-            raise ValueError('Панель не найдена.')
+            raise ValueError('Подключение не найдено.')
         if p['owner'] != uid:
-            self.card(uid, '🤝 ' + p['name'], 'Общая панель администратора. Чаты личные. API-ключ скрыт; запросы расходуют баланс владельца.',
-                      keyboard([btn('✓ Выбрать', f'panel:{pid}'), btn('‹ Панели', 'panels')]))
+            self.card(uid, '🤝 ' + p['name'], 'Доступ выдал администратор. Ваши чаты личные. Запросы оплачивает владелец API-ключа.',
+                      keyboard([btn('✓ Выбрать', f'panel:{pid}'), btn('‹ Провайдеры', 'panels')]))
             return
         self.card(uid, '⚙️ ' + p['name'], p['url'] + '\nПотоковый ответ: ' + ('включён' if p['stream'] else 'выключен'), keyboard(
             [btn('✏️ Название', f'renamepanel:{pid}'), btn('🔑 API-ключ', f'rekey:{pid}')],
             [btn('🔎 Проверить API', f'check:{pid}'), btn('↔️ Режим ответа', f'stream:{pid}')],
-            [btn('🗑 Удалить', f'delpanel:{pid}', 'danger'), btn('‹ Панели', 'panels')]))
+            [btn('🗑 Удалить', f'delpanel:{pid}', 'danger'), btn('‹ Провайдеры', 'panels')]))
 
     def provider(self, panel, uid=None):
         if uid is not None:
             panel = self.store.panel(uid, panel['id'])
             if not panel:
-                raise ValueError('Доступ к панели отозван.')
+                raise ValueError('Доступ к провайдеру отозван.')
         return Provider(panel, self.store.cipher)
 
     def panel_models(self, uid, panel, refresh=False):
@@ -1453,13 +1601,13 @@ class AIChat:
         title = 'Избранное' if favorites else 'Модели'
         if pages > 1:
             title += f'   {page+1}/{pages}'
-        body = 'Выбери модель для текущего чата. История сохранится.'
+        body = 'Выберите модель. История сохранится в этом чате.'
         if current and current['model']:
             body = 'Сейчас — ' + self.model_label(current['model']) + '\nИстория останется в этом чате.'
         if query:
             body = f'Поиск «{query}» · найдено {len(visible)}'
         elif not visible:
-            body = 'Выбери модель и нажми «В избранное».' if favorites else 'Модели не найдены. Обнови список.'
+            body = 'Выберите модель и нажмите «В избранное».' if favorites else 'Модели не найдены. Обновите список.'
         if not panels:
             return self.home(uid)
         if cached['failed']:
@@ -1500,7 +1648,7 @@ class AIChat:
         if not chat:
             raise ValueError('Чат не найден.')
         if not self.store.panel(uid, chat['panel']):
-            raise ValueError('Доступ к панели отозван.')
+            raise ValueError('Доступ к провайдеру отозван.')
         return chat
 
     def settings(self, uid):
@@ -1694,9 +1842,9 @@ class AIChat:
         model = chat['model'] or self.store.preferred_model(uid, p)
         self.states[uid] = {'step': 'image_prompt'}
         self.card(uid, '🖼 Нарисовать изображение',
-                  f"Панель: {p['name']}\nМодель: {self.model_label(model) if model else 'не выбрана'}\n\n"
+                  f"Провайдер · {p['name']}\nМодель · {self.model_label(model) if model else 'не выбрана'}\n\n"
                   'Напиши, что нарисовать. Можно просто отправить «Нарисуй…» в обычный чат.\n\n'
-                  'Для рисования бот найдёт модель изображений в этой панели. Можно выбрать её вручную через «Модели». Поддержка рисования зависит от панели.',
+                  'Бот подберёт модель изображений у этого провайдера. Её можно выбрать вручную через «Модели». Поддержка рисования зависит от провайдера.',
                   keyboard([btn('🧠 Сменить модель', 'models'), btn('↩ Отмена', 'home')]))
 
     def send_pictures(self, uid, job, references, as_file=False, caption=None):
@@ -1727,7 +1875,7 @@ class AIChat:
         chat = self.store.chat(uid)
         panel = self.store.panel(uid, chat['panel'])
         if not panel:
-            raise ValueError('Доступ к панели отозван.')
+            raise ValueError('Доступ к провайдеру отозван.')
         model = chat['model'] or self.store.preferred_model(uid, panel)
         self.require_subscription(uid)
         configured = self.cfg.get('image_model', '')
@@ -1738,7 +1886,7 @@ class AIChat:
             available = self.provider(panel, uid).models()
             candidates = sorted(name for name in available if is_image(name))
             if not candidates:
-                raise ValueError('В панели не найдена модель для картинок. Выбери модель изображений в «Модели» или попроси владельца подключить её.')
+                raise ValueError('У провайдера нет модели для рисования. Выберите модель в «Модели» или попросите владельца подключить её.')
             model = candidates[0]
         rates = self.cfg.get('image_prices', {})
         cost = rates.get(panel['url'] + '|' + model, rates.get(model)) if isinstance(rates, dict) else None
@@ -1758,7 +1906,7 @@ class AIChat:
             usage = result.get('usage')
             _, references = output_parts({'images': result.get('data', [])})
             if not references:
-                raise ValueError('Панель не вернула картинку. Выбери модель изображений и проверь поддержку /images/generations.')
+                raise ValueError('Провайдер не вернул картинку. Выберите модель изображений и проверьте поддержку /images/generations.')
             if job.cancel.is_set():
                 raise Cancelled()
             as_file = bool(re.search(r'(?i)\b(?:файлом|оригинал|as a file)\b', prompt))
@@ -1860,7 +2008,7 @@ class AIChat:
         chat = self.owned_chat(uid, cid) if cid else self.store.chat(uid)
         panel = self.store.panel(uid, chat['panel'])
         if not panel:
-            raise ValueError('Доступ к панели отозван.')
+            raise ValueError('Доступ к провайдеру отозван.')
         original = (chat['panel'], chat['model'] or self.store.preferred_model(uid, panel))
         failed_panels = set()
         for pid, model in self.completion_choices(uid, job, original):
@@ -1875,13 +2023,13 @@ class AIChat:
                 return self._generation_once(uid,job,content,cid=chat['id'],fmt=fmt,retry=retry,notice=notice)
             except ProviderQuotaError:
                 failed_panels.add(pid)
-        raise ValueError('У доступных панелей исчерпан баланс. Администратор может пополнить их или настроить резервные модели.')
+        raise ValueError('У доступных провайдеров исчерпан баланс. Администратор может пополнить их или настроить резервные модели.')
 
     def _generation_once(self, uid, job, content, cid=None, fmt=None, retry=False, notice=''):
         chat = self.owned_chat(uid, cid) if cid else self.store.chat(uid)
         panel = self.store.panel(uid, chat['panel'])
         if not panel:
-            raise ValueError('Доступ к панели отозван.')
+            raise ValueError('Доступ к провайдеру отозван.')
         model = chat['model'] or self.store.preferred_model(uid, panel)
         if not model:
             raise ValueError('Сначала выбери модель.')
@@ -2018,7 +2166,7 @@ class AIChat:
                 file.name = name
                 prepared_files.append(file)
             if not answer.strip() and not pictures and not prepared_files and not image_jobs:
-                raise ValueError('Модель не вернула текст или изображение. Проверь модель и режим потока панели.')
+                raise ValueError('Модель не вернула текст или изображение. Проверьте модель и режим ответа провайдера.')
             if len(answer) > 120000:
                 raise ValueError('Ответ слишком большой; уменьши лимит генерации.')
             stored_answer = answer + ('\n[Изображение от ИИ]' if pictures else '')
@@ -2148,7 +2296,7 @@ class AIChat:
                 if job.cancel.is_set():
                     raise Cancelled()
                 if mode == 'api':
-                    raise ValueError('Панель не распознала аудио. Проверь модель и /audio/transcriptions или включи локальное распознавание.') from None
+                    raise ValueError('Провайдер не распознал аудио. Проверьте модель и /audio/transcriptions или включите локальное распознавание.') from None
         if text is None:
             text = self.local_transcribe(uid,job,raw)
         if job.cancel.is_set():
@@ -2161,7 +2309,7 @@ class AIChat:
     def transcribe_api(self, uid, job, message, raw):
         panel = self.prepare_panel(uid)
         if not panel:
-            raise ValueError('Сначала выбери доступную панель в меню «Панели».')
+            raise ValueError('Сначала выберите доступную модель в «🧠 Модели».')
         obj = message.voice or message.audio
         seconds = getattr(obj, 'duration', 0) or 60
         rate = self.cfg['transcription_usd_per_minute']
@@ -2208,7 +2356,7 @@ class AIChat:
             raise ValueError('Нужны права администратора.')
         order = self.cfg.get('failover_priority',[])
         self.card(uid,'🔁 Резервные модели',
-                  'Сначала та же модель в другой разрешённой панели, затем модели по списку ниже.\n\n'+
+                  'Сначала бот ищет ту же модель у другого доступного провайдера, затем пробует модели из списка.\n\n'+
                   ('\n'.join(f'{i+1}. {m}' for i,m in enumerate(order)) or 'Список пока пуст.')+
                   '\n\nПереключение — только при явной ошибке баланса/квоты, до начала ответа. Личные лимиты не обходятся.',
                   keyboard([btn('✏️ Порядок','routing_edit'),btn('‹ Управление','admin')]))
@@ -2221,16 +2369,16 @@ class AIChat:
         panels = self.store.one('SELECT COUNT(*) AS n FROM panels WHERE owner=?', (uid,))['n']
         shared = self.store.one('SELECT COUNT(*) AS n FROM panel_shares s JOIN panels p ON p.id=s.panel WHERE p.owner=?', (uid,))['n']
         self.card(uid, 'Управление ботом',
-                  f'Пользователей — {users}\nПанелей — {panels}\nРазрешений — {shared}\n\n'
-                  'Сначала подключи панель. Затем пригласи пользователя и выбери, какие панели ему открыть.',
-                  keyboard([btn('Панели', 'panels', 'primary'), btn('Резервные модели', 'routing')],
+                  f'Пользователей — {users}\nПровайдеров — {panels}\nРазрешений — {shared}\n\n'
+                  '«Провайдеры» — подключение ИИ и проверка ключа.\n«Пользователи» — срок доступа и выбор провайдера для каждого человека.',
+                  keyboard([btn('Провайдеры', 'panels', 'primary'), btn('Резервные модели', 'routing')],
                            [btn('Пользователи', 'friends'), btn('Пригласить', 'invite')],
                            [btn('База и копии', 'database')], [btn('‹ Меню', 'home')]))
 
     def database_menu(self, uid):
         if uid not in self.admins:
             raise ValueError('Только для администратора.')
-        self.card(uid, 'База и копии', 'Скачай копию до восстановления. Храни ключ secret.key отдельно.',
+        self.card(uid, 'База и копии', 'Скачайте копию перед восстановлением. Храните secret.key отдельно.',
                   keyboard([btn('Скачать копию', 'backup'), btn('Восстановить', 'restore')],
                            [btn('Очистить базу', 'cleardb', 'danger')], [btn('‹ Управление', 'admin')]))
 
@@ -2247,13 +2395,13 @@ class AIChat:
             count = self.store.one('SELECT COUNT(*) AS n FROM panel_shares s JOIN panels p ON p.id=s.panel WHERE s.friend=? AND p.owner=?', (friend, uid))['n']
             buttons.append([btn(('🟢 ' if active else '⚪ ') + str(friend), f'friend:{friend}',
                                 'success' if active else 'primary'),
-                            btn(f'🤝 Панели {friend}', f'shares:{friend}')])
+                            btn(f'Провайдеры · {count}', f'shares:{friend}')])
         buttons += self.page_nav(page, total, 'friendpage')
-        buttons += [[btn('✚ Друг по ID', 'addfriend'), btn('🔗 Пригласить', 'invite')],
+        buttons += [[btn('Добавить по ID', 'addfriend'), btn('🔗 Пригласить', 'invite')],
                     [btn('🔄 Обновить', f'friendpage:{page}'), btn('‹ Управление', 'admin')]]
-        self.card(uid, f'👥 Друзья · {len(friends)} · {page+1}/{total}',
-                  '🟢 Есть подписка · ⚪ нет доступа к ИИ.\nКарточка друга — срок доступа и отключение. «Панели» — выбор твоих API-панелей для него.' if friends else
-                  'Добавь друга по Telegram ID или отправь ему приглашение. Затем выдай срок доступа и выбери панели.',
+        self.card(uid, f'Пользователи · {len(friends)} · {page+1}/{total}',
+                  '🟢 Срок действует · ⚪ Срок не назначен или истёк.\nНажмите ID, чтобы изменить срок. Для работы нужен хотя бы один провайдер.' if friends else
+                  'Нажмите «Добавить по ID», укажите Telegram ID пользователя, выберите срок и откройте доступ к провайдеру.',
                   keyboard(*buttons))
 
     def friend_card(self, uid, friend):
@@ -2263,11 +2411,11 @@ class AIChat:
             raise ValueError('Укажи ID друга. У администраторов доступ без срока.')
         count = self.store.one('SELECT COUNT(*) AS n FROM panel_shares s JOIN panels p ON p.id=s.panel WHERE p.owner=? AND s.friend=?', (uid, friend))['n']
         registered = bool(self.store.user(friend))
-        self.card(uid, f'👤 Друг · {friend}', self.subscription_label(friend) +
-                  f'\nРегистрация: {"готова" if registered else "нужно открыть /start"}\nТвоих выданных панелей: {count}\n\nСначала выбери срок, затем выдай панели. Продление прибавляет дни; бессрочный доступ не сокращается. История у друга личная.',
+        self.card(uid, f'Пользователь · {friend}', self.subscription_label(friend) +
+                  f'\nРегистрация: {"готова" if registered else "нужно открыть /start"}\nДоступных провайдеров от вас — {count}\n\n1. Выберите срок.\n2. Нажмите «Провайдеры пользователя» и выберите подключение.\n\nПри продлении дни прибавляются. Бессрочный доступ сохраняется.',
                   keyboard([btn('+7 дней', f'grant:{friend}:7'), btn('+30 дней', f'grant:{friend}:30')],
                            [btn('+90 дней', f'grant:{friend}:90'), btn('Без срока', f'grant:{friend}:0')],
-                           [btn('🤝 Панели друга', f'shares:{friend}'), btn('👥 Все друзья', 'friends')],
+                           [btn('Провайдеры пользователя', f'shares:{friend}'), btn('Все пользователи', 'friends')],
                            [btn('⛔ Отключить', f'revokefriend:{friend}', 'danger'), btn('‹ Управление', 'admin')]))
 
     def share_menu(self, uid, friend, page=0):
@@ -2284,21 +2432,21 @@ class AIChat:
                                f'sharetoggle:{friend}:{p["id"]}:{page}','success' if granted else 'primary'))
         rows = [choices[i:i+2] for i in range(0,len(choices),2)]
         rows += self.page_nav(page,pages,f'shares:{friend}')
-        rows += [[btn('👤 Карточка друга',f'friend:{friend}'),btn('👥 Все друзья','friends')]]
-        body = '✅ Разрешена · ➕ Выдать. Нажми панель, чтобы включить или отключить доступ. Ключ скрыт, расходы идут с твоего API-баланса.'
+        rows += [[btn('Карточка пользователя',f'friend:{friend}'),btn('Все пользователи','friends')]]
+        body = 'Нажмите ➕ рядом с провайдером, чтобы разрешить доступ. Нажмите ✅, чтобы закрыть его. Пользователь не видит ваш ключ. Запросы оплачиваете вы.'
         if not self.store.has_subscription(friend):
-            body += '\n\nСначала выдай срок доступа в карточке друга.'
-        self.card(uid,f'🤝 Панели для {friend} · {page+1}/{pages}',body,keyboard(*rows))
+            body += '\n\nДля работы назначьте срок в карточке пользователя.'
+        self.card(uid,f'Провайдеры для {friend} · {page+1}/{pages}',body,keyboard(*rows))
 
     def invite(self, uid, days=None):
         if uid not in self.admins:
             raise ValueError('Нужны права администратора.')
         if days is None:
-            self.card(uid, '🔗 Пригласить друга',
-                      'Выбери срок доступа. Подписка начнётся, когда новый друг откроет ссылку. Ссылка одноразовая и действует 24 часа.',
+            self.card(uid, 'Пригласить пользователя',
+                      'Срок начнётся после перехода по ссылке. Она действует один раз в течение 24 часов. После входа откройте пользователю доступ к провайдеру.',
                       keyboard([btn('7 дней', 'invite:7', 'success'), btn('30 дней', 'invite:30', 'success')],
                                [btn('90 дней', 'invite:90', 'success'), btn('Без срока', 'invite:0', 'success')],
-                               [btn('👥 Друзья', 'friends'), btn('‹ Управление', 'admin')]))
+                               [btn('Пользователи', 'friends'), btn('‹ Управление', 'admin')]))
             return
         if days not in (0, 7, 30, 90):
             raise ValueError('Неизвестный срок доступа.')
@@ -2306,7 +2454,7 @@ class AIChat:
         self.store.write('INSERT INTO invites(code,uses,expires,days) VALUES(?,?,?,?)', (code, 1, now() + 86400, days))
         name = self.bot.get_me().username
         term = f'{days} дней' if days else 'без срока'
-        self.tell(uid, f'🔗 Доступ: {term}. Перешли ссылку другу. Она действует один раз, в течение 24 часов.\n\nhttps://t.me/{name}?start=invite_{code}')
+        self.tell(uid, f'🔗 Доступ: {term}. Отправьте ссылку новому пользователю. Она одноразовая и действует 24 часа. После входа выберите провайдера в разделе «Пользователи».\n\nhttps://t.me/{name}?start=invite_{code}')
 
     def admit(self, uid, code):
         if uid in self.admins or self.store.user(uid):
@@ -2338,18 +2486,27 @@ class AIChat:
         with lock:
             try:
                 command, argument = telegram_command(message.text)
-                if command != '/start':
-                    self.tell(uid, 'Используй кнопки снизу или /start.')
+                if command == '/id':
+                    self.bot.send_message(uid, f'Ваш Telegram ID — {uid}')
                     return
-                if argument.startswith('invite_'):
-                    self.admit(uid,argument[7:])
-                self.states.pop(uid,None)
+                if command not in ('/start', '/help', '/cancel'):
+                    self.tell(uid, 'Отправьте /help для подсказки или /start, чтобы открыть чат.')
+                    return
+                if command == '/help' and self.states.get(uid, {}).get('step') in (
+                        'panel_name', 'panel_url', 'panel_token'):
+                    return self.setup_prompt(uid, 'Вы подключаете провайдера ИИ. Выйти из настройки — /cancel.')
+                if command == '/start' and argument.startswith('invite_'):
+                    self.admit(uid, argument[7:])
+                self.states.pop(uid, None)
                 if self.gate(uid):
                     with self.menu_lock:
                         self.menu_ids.pop(uid, None)
-                    self.home(uid, start=True)
+                    if command == '/help':
+                        self.help_menu(uid)
+                    else:
+                        self.home(uid, start=True)
             except ValueError as error:
-                self.tell(uid,str(error))
+                self.tell(uid, str(error))
 
     def callback(self, call):
         if call.id:
@@ -2369,8 +2526,8 @@ class AIChat:
                 data = call.data
                 parts = data.split(':')
                 action = parts[0]
-                if uid not in self.admins and action in ('panels','panelpage','panel','panelcfg','addpanel','renamepanel','rekey','stream','check','delpanel','yespanel'):
-                    raise ValueError('Панелями управляет только администратор.')
+                if uid not in self.admins and action in ('providerhelp','defaultname','changeurl','panels','panelpage','panel','panelcfg','addpanel','renamepanel','rekey','stream','check','delpanel','yespanel'):
+                    raise ValueError('Подключения доступны только администратору.')
                 if action == 'stop':
                     job = self.jobs.get(uid)
                     if len(parts)>1 and (not job or parts[1]!=job.token):
@@ -2381,12 +2538,22 @@ class AIChat:
                     with self.menu_lock:
                         outdated = self.menu_ids.get(uid) != call.message.message_id
                     if outdated:
-                        self.tell(uid, 'Это старое меню. Открой актуальное через /start или «☰ Меню».')
+                        self.tell(uid, 'Это старое меню. Нажмите /start или «☰ Меню».')
                         return
                 if action == 'noop':
                     return
                 if uid in self.jobs and action not in ('home', 'usage'):
                     raise ValueError('Дождись ответа или нажми «Стоп», прежде чем менять настройки.')
+                if action in ('defaultname', 'changeurl'):
+                    draft = self.states.get(uid, {})
+                    expected = 'panel_name' if action == 'defaultname' else 'panel_token'
+                    if draft.get('step') != expected:
+                        return self.home(uid)
+                    if action == 'defaultname':
+                        draft['name'] = 'Основной'
+                    draft.pop('url', None)
+                    draft['step'] = 'panel_url'
+                    return self.setup_prompt(uid)
                 if action not in ('confirmrestore', 'confirmcleardb', 'confirmrevoke', 'yespanel', 'yeschat', 'confirm_all_chats'):
                     self.states.pop(uid, None)
                 if action in ('home', 'checkaccess'):
@@ -2398,13 +2565,15 @@ class AIChat:
                     self.resume(uid)
                 elif action == 'help':
                     self.help_menu(uid)
+                elif action == 'providerhelp':
+                    self.provider_help(uid)
                 elif action == 'addpanel':
                     self.states[uid] = {'step': 'panel_name'}
-                    self.tell(uid, 'Как назвать подключение? Например, «Основное».', title='1 из 3  ·  Название')
+                    self.setup_prompt(uid)
                 elif action == 'panel':
                     pid = int(parts[1])
                     if not self.store.panel(uid, pid):
-                        raise ValueError('Панель не найдена.')
+                        raise ValueError('Подключение не найдено.')
                     self.store.write('UPDATE users SET active=?,current_chat=NULL WHERE id=?', (pid, uid))
                     self.cache.pop(uid, None)
                     self.models(uid)
@@ -2414,27 +2583,30 @@ class AIChat:
                     pid = int(parts[1])
                     panel = self.store.panel(uid, pid)
                     if not panel:
-                        raise ValueError('Панель не найдена.')
+                        raise ValueError('Подключение не найдено.')
                     if panel['owner'] != uid:
-                        raise ValueError('Изменять общую панель может только её владелец.')
+                        raise ValueError('Изменять подключение может только его владелец.')
                     if action in ('renamepanel', 'rekey'):
                         self.states[uid] = {'step': action, 'panel': pid}
-                        self.tell(uid, 'Введи новое название.' if action == 'renamepanel' else 'Пришли новый API-ключ. Старый ключ сохранится, если проверка не пройдёт.')
+                        self.tell(uid, 'Введите новое название.' if action == 'renamepanel' else 'Пришлите новый API-ключ. Старый ключ сохранится, если проверка не пройдёт.')
                     elif action == 'stream':
                         self.store.write('UPDATE panels SET stream=1-stream WHERE owner=? AND id=?', (uid, pid))
                         self.panel_settings(uid, pid)
                     elif action == 'check':
                         start = now()
                         models = self.provider(panel).models()
-                        self.card(uid, '✅ API доступен', f'Моделей: {len(models)}\nВремя: {now() - start:.2f} с\nПроверен /models. Поддержку фото и голоса нужно проверять выбранной моделью.')
+                        self.card(uid, '✓ Список моделей получен',
+                                  f'Доступно моделей — {len(models)}\nВремя ответа — {now() - start:.2f} с\n\n'
+                                  'Проверен только запрос /models. Для проверки чата задайте вопрос.',
+                                  keyboard([btn('К чату', 'resume'), btn('‹ К провайдеру', f'panelcfg:{pid}')]))
                     elif action == 'delpanel':
                         self.states[uid] = {'step':'delete_panel','panel':pid,'expires':now()+300}
-                        self.card(uid, '🗑 Удалить панель?', panel['name'] + '\nБудут удалены ключ, все чаты панели и избранное.', keyboard(
+                        self.card(uid, '🗑 Удалить подключение?', panel['name'] + '\nБудут удалены ключ, все чаты этого провайдера и избранное.', keyboard(
                             [btn('Да, удалить', f'yespanel:{pid}', 'danger'), btn('Отмена', f'panelcfg:{pid}')]))
                     else:
                         state = self.states.get(uid,{})
                         if state.get('step')!='delete_panel' or state.get('panel')!=pid or state.get('expires',0)<now():
-                            raise ValueError('Подтверди удаление панели заново.')
+                            raise ValueError('Подтвердите удаление подключения ещё раз.')
                         self.states.pop(uid,None)
                         with self.store.db() as c:
                             c.execute('DELETE FROM panels WHERE id=? AND owner=?', (pid, uid))
@@ -2488,7 +2660,7 @@ class AIChat:
                     count = self.store.one('SELECT COUNT(*) AS n FROM chats WHERE owner=?',(uid,))['n']
                     self.states[uid] = {'step':'delete_all_chats','expires':now()+300}
                     self.card(uid,'🗑 Удалить все мои чаты?',
-                              f'Будут удалены все твои чаты и сообщения: {count}. Панели, избранное и настройки сохранятся. Отменить удаление нельзя.',
+                              f'Будут удалены все ваши чаты и сообщения ({count}). Подключения, избранное и настройки сохранятся. Отменить удаление нельзя.',
                               keyboard([btn('Да, удалить все','confirm_all_chats','danger'),btn('Отмена','chats')]))
                 elif action == 'confirm_all_chats':
                     state = self.states.get(uid,{})
@@ -2624,7 +2796,7 @@ class AIChat:
                     if uid not in self.admins:
                         raise ValueError('Нужны права администратора.')
                     self.states[uid] = {'step': 'friend_id'}
-                    self.tell(uid, 'Отправь числовой Telegram ID друга. Он увидит свой ID в «Мой доступ». «☰ Меню» — отмена.')
+                    self.tell(uid, 'Пришлите числовой Telegram ID пользователя. Он может узнать его с помощью /id.')
                 elif action == 'friend':
                     self.friend_card(uid, int(parts[1]))
                 elif action in ('shares', 'sharetoggle'):
@@ -2638,7 +2810,7 @@ class AIChat:
                         pid = int(parts[2])
                         p = self.store.one('SELECT * FROM panels WHERE id=? AND owner=?', (pid, uid))
                         if not p:
-                            raise ValueError('Выдавать можно только собственные панели.')
+                            raise ValueError('Выберите собственное подключение.')
                         with self.store.db() as c:
                             exists = c.execute('SELECT 1 FROM panel_shares WHERE panel=? AND friend=?', (pid, friend)).fetchone()
                             if exists:
@@ -2669,7 +2841,7 @@ class AIChat:
                     if friend <= 0 or friend in self.admins:
                         raise ValueError('Нельзя отключить доступ администратору.')
                     self.states[uid] = {'step': 'revoke_friend', 'friend': friend, 'expires': now() + 300}
-                    self.card(uid, 'Отключить доступ?', f'Друг {friend} больше не сможет отправлять запросы к ИИ. Его панели и история сохранятся.',
+                    self.card(uid, 'Отключить доступ?', f'Друг {friend} больше не сможет отправлять запросы к ИИ. Назначенные провайдеры и история сохранятся.',
                               keyboard([btn('⛔ Отключить', 'confirmrevoke', 'danger'), btn('Отмена', 'friends')]))
                 elif action == 'confirmrevoke':
                     state = self.states.get(uid, {})
@@ -2700,7 +2872,7 @@ class AIChat:
                     if self.jobs:
                         raise ValueError('Перед очисткой дождись завершения запросов.')
                     self.states[uid] = {'step':'clear_confirm','expires':now()+300}
-                    self.card(uid,'🗑 Очистить базу?', 'Будут удалены все пользователи, панели и чаты. Сначала сохранится зашифрованная копия. Подтверждение действует 5 минут.',keyboard([btn('Да, очистить','confirmcleardb','danger'),btn('Отмена','admin')]))
+                    self.card(uid,'🗑 Очистить базу?', 'Будут удалены все пользователи, провайдеры и чаты. Сначала сохранится зашифрованная копия. Подтверждение действует 5 минут.',keyboard([btn('Да, очистить','confirmcleardb','danger'),btn('Отмена','admin')]))
                 elif action == 'confirmcleardb':
                     state = self.states.get(uid, {})
                     if uid not in self.admins or state.get('step') != 'clear_confirm' or state.get('expires', 0) < now():
@@ -2766,16 +2938,26 @@ class AIChat:
 
     def _message(self, message):
         uid = message.from_user.id
-        with self.menu_lock:
-            self.menu_ids.pop(uid, None)
         text = message.text or ''
         command, _ = telegram_command(text)
         if command:
-            if command == '/start':
-                self.command(message)
-            else:
-                self.tell(uid,'Нажми «☰ Меню» или отправь /start.')
-            return
+            return self.command(message)
+        with self.menu_lock:
+            self.menu_ids.pop(uid, None)
+        # A pasted bot token must never reach an AI provider or become a chat title.
+        if (self.cfg['telegram_token'] in text or re.search(r'\b[0-9]{1,19}:[\w-]{20,}', text)):
+            self.erase(message)
+            hint = 'Это похоже на токен Telegram. Он нужен только при установке бота.'
+            if self.states.get(uid, {}).get('step') in ('panel_name', 'panel_url', 'panel_token'):
+                return self.setup_prompt(uid, hint)
+            return self.tell(uid, hint)
+        if (re.match(r'^(?:Bearer +)?sk-[\w-]{12,}$', text.strip(), re.I)
+                and self.states.get(uid, {}).get('step') not in ('panel_token', 'rekey')):
+            self.erase(message)
+            hint = 'Похоже на API-ключ. Отправляйте его только на шаге «Ключ API».'
+            if self.states.get(uid, {}).get('step') in ('panel_name', 'panel_url'):
+                return self.setup_prompt(uid, hint)
+            return self.tell(uid, hint)
         route = SHORTCUTS.get(text) or {
             '🏠 Меню':'home', '⏹ Стоп':'stop', '⭐ Избранное':'models:favorites',
             '⚙️ Настройки':'settings', '🎟 Доступ':'subscription', '🛠 Админка':'admin', '📚 Панели':'panels'
@@ -2795,7 +2977,7 @@ class AIChat:
             blob = self.download(message.document)
             payload = self.store.decode_backup(blob)
             self.states[uid] = {'step': 'import_confirm', 'blob': blob, 'expires': now() + 300}
-            self.card(uid, 'Заменить всю базу?', f"Пользователей: {len(payload['users'])}\nПанелей: {len(payload['panels'])}\nПеред заменой сохранится локальная копия.",
+            self.card(uid, 'Заменить всю базу?', f"Пользователей: {len(payload['users'])}\nПровайдеров — {len(payload['panels'])}\nПеред заменой сохранится локальная копия.",
                       keyboard([btn('Заменить БД', 'confirmrestore', 'danger'), btn('Отмена', 'home')]))
             return
         if message.content_type != 'text':
@@ -2863,38 +3045,13 @@ class AIChat:
             self.friend_card(uid, friend)
         elif step in ('panel_name','panel_url','panel_token','renamepanel','rekey') and uid not in self.admins:
             self.states.pop(uid,None)
-            raise ValueError('Панелями управляет только администратор.')
-        elif step == 'panel_name':
-            name = readable_name(text)
-            if not name or len(name) > 60:
-                raise ValueError('Название: 1–60 символов.')
-            self.states[uid] = {'step': 'panel_url', 'name': name}
-            self.tell(uid, 'Пришли базовый адрес API провайдера, например https://example.org/v1', title='2 из 3  ·  Адрес API')
-        elif step == 'panel_url':
-            url = normalize_url(text)
-            public_host(url)
-            state.update(step='panel_token', url=url)
-            self.tell(uid, url + '\n\nПришли ключ этой панели. Я попробую удалить сообщение с ключом.', title='3 из 3  ·  Ключ API')
-        elif step == 'panel_token':
-            self.erase(message)
-            encrypted = self.store.cipher.encrypt(text.strip().encode()).decode()
-            panel = {'url': state['url'], 'token': encrypted}
-            records = self.provider(panel).model_records()
-            available = [m['id'] for m in records]
-            selected = universal_model(records)
-            if not selected:
-                raise ValueError('В панели не найдены разговорные модели. Добавление отменено.')
-            pid = self.store.write('INSERT INTO panels(owner,name,url,token,model) VALUES(?,?,?,?,?)', (uid, state['name'], state['url'], encrypted,selected))
-            self.store.write('INSERT INTO panel_choices VALUES(?,?,?)',(uid,pid,selected))
-            self.store.write('UPDATE users SET active=?,current_chat=NULL WHERE id=?', (pid, uid))
-            self.states.pop(uid, None)
-            self.catalog_cache[pid] = {'key': (state['url'], encrypted), 'models': available, 'expires': now()+600}
-            self.cache.pop(uid,None)
-            self.home(uid, start=True)
+            raise ValueError('Подключения доступны только администратору.')
+        elif step in ('panel_name', 'panel_url', 'panel_token'):
+            return self.provider_setup(uid, message)
         elif step in ('renamepanel', 'rekey'):
             panel = self.store.panel(uid, state['panel'])
             if not panel or panel['owner'] != uid:
-                raise ValueError('Панель не найдена или нет прав на изменение.')
+                raise ValueError('Подключение не найдено или нет прав на изменение.')
             if step == 'renamepanel':
                 name = readable_name(text)
                 if not name or len(name) > 60:
@@ -2995,13 +3152,18 @@ class AIChat:
         threading.Thread(target=self.maintenance, daemon=True).start()
         try:
             try:
-                self.bot.set_my_commands([types.BotCommand('start', 'Открыть чат')])
+                self.bot.set_my_commands([
+                    types.BotCommand('start', 'Открыть чат и вернуть кнопки'),
+                    types.BotCommand('help', 'Как начать и что можно отправить'),
+                    types.BotCommand('id', 'Мой Telegram ID'),
+                    types.BotCommand('cancel', 'Выйти из текущего шага'),
+                ])
                 self.bot.set_chat_menu_button(menu_button=types.MenuButtonCommands())
             except (requests.RequestException, telebot.apihelper.ApiException) as exc:
                 if getattr(exc, 'error_code', None) == 401:
                     raise
                 print('Меню Telegram не обновлено. Команда /start доступна вручную.', flush=True)
-            print('AI Chat запущен. Секретные ключи и сообщения не записываются в журнал.', flush=True)
+            print('AI Chat запущен. Откройте личный чат с ботом и отправьте /start. Подсказки — /help.', flush=True)
             self.bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30, allowed_updates=['message', 'callback_query'])
         finally:
             self.closed.set()
@@ -3012,8 +3174,10 @@ class AIChat:
 
 def main():
     parser = argparse.ArgumentParser(description='AI Chat — Telegram AI client')
-    parser.add_argument('--setup', action='store_true', help='Configure credentials outside the repository')
-    parser.add_argument('--prepare-speech',action='store_true',help='Download and validate local speech recognition model')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--setup', action='store_true', help='Настроить токен Telegram и ID администраторов')
+    mode.add_argument('--check', action='store_true', help='Проверить настройки локально без подключения к Telegram и ИИ')
+    mode.add_argument('--prepare-speech', action='store_true', help='Загрузить и проверить модель распознавания речи')
     args = parser.parse_args()
     if args.setup:
         try:
@@ -3023,7 +3187,22 @@ def main():
             raise SystemExit(1) from None
         print('Настройки Telegram проверены и сохранены.')
         return
-    cfg = configuration()
+    cfg = configuration(interactive=not args.check)
+    if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]{20,}', cfg['telegram_token']):
+        raise ConfigurationError('Проверьте telegram_token. Нужен полный токен Telegram от BotFather, без пробелов.')
+    if args.check:
+        data = cfg['data_path']
+        key = data / 'secret.key'
+        if (data / 'bot.db').exists() and not key.exists():
+            raise ConfigurationError('Для существующей bot.db нужен исходный secret.key. Восстановите его из копии.')
+        if key.exists():
+            try:
+                Fernet(key.read_bytes().strip())
+            except ValueError:
+                raise ConfigurationError('Проверьте исходный secret.key. Файл повреждён.') from None
+        print('✓ Формат токена и ID проверен. Каталог данных доступен.')
+        print('Проверка локальная. Запустите бота и отправьте /start в личный чат.')
+        return
     if args.prepare_speech:
         app = AIChat(cfg)
         try:
@@ -3040,6 +3219,18 @@ if __name__ == '__main__':
         main()
     except KeyboardInterrupt:
         print('AI Chat остановлен.')
+    except ConfigurationError as error:
+        print('AI Chat ·', error)
+        raise SystemExit(1) from None
+    except PermissionError:
+        print('AI Chat · Проверьте права на чтение настроек и запись в каталог данных.')
+        raise SystemExit(1) from None
+    except telebot.apihelper.ApiException as error:
+        if getattr(error, 'error_code', None) == 401:
+            print('Telegram отклонил токен. Проверьте telegram_token или выполните настройку заново.')
+        else:
+            print('Нет ответа от Telegram. Проверьте доступ сервера к api.telegram.org.')
+        raise SystemExit(1) from None
     except Exception:
-        print('Не удалось запустить AI Chat. Проверь config.json, зависимости и локальные настройки (--setup). Секреты не выводятся.')
+        print('Не удалось запустить AI Chat. Проверьте настройки командой python main.py --check в том же окружении.')
         raise SystemExit(1)

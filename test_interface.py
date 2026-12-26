@@ -82,6 +82,106 @@ class InterfaceTests(unittest.TestCase):
         self.tap('home')
         self.assertNotIn(1, self.app.states)
 
+    def test_setup_retry_back_and_help_do_not_save_a_key(self):
+        import requests
+        self.app.provider = Mock()
+        lookup = self.app.provider.return_value.model_records
+        lookup.side_effect = [requests.Timeout('hidden-detail'), [{'id': 'demo-chat'}]]
+        self.send('/start')
+        self.tap('providerhelp')
+        self.assertIn('Base URL', self.bot.edit_message_text.call_args.args[0])
+        self.tap('addpanel')
+        self.tap('defaultname')
+        self.assertEqual(self.app.states[1], {'step': 'panel_url', 'name': 'Основной'})
+        with patch('main.public_host') as resolve:
+            for bad in ('https://api.example.com/v1', 'https://provider.test/v1/models',
+                        'https://provider.test/v1/chat/completions', 'ftp://provider.test'):
+                self.send(bad)
+                self.assertEqual(self.app.states[1]['step'], 'panel_url')
+            resolve.assert_not_called()
+            self.send('https://first.test/v1')
+            self.send('/help')
+            self.assertIn('changeurl', self.options())
+            self.tap('changeurl')
+            self.assertNotIn('url', self.app.states[1])
+            self.send('https://second.test/v1')
+        self.send('test-private-key')
+        self.assertNotIn('hidden-detail', str(self.bot.method_calls))
+        self.assertNotIn('test-private-key', str(self.bot.method_calls))
+        self.assertEqual(self.app.states[1], {'step': 'panel_token', 'name': 'Основной',
+                                              'url': 'https://second.test/v1'})
+        self.assertIn('changeurl', self.options())
+        self.assertEqual(self.store.rows('SELECT id FROM panels'), [])
+        self.send('new-key')
+        self.assertNotIn(1, self.app.states)
+        self.assertIn('Список моделей получен', self.bot.send_message.call_args.args[1])
+        self.assertEqual(self.store.panel(1)['url'], 'https://second.test/v1')
+        self.assertEqual(self.store.chat(1)['model'], 'demo-chat')
+        self.assertEqual(lookup.call_count, 2)
+
+    def test_telegram_token_never_goes_to_provider(self):
+        self.app.provider = Mock()
+        self.app.launch = Mock()
+        self.send('/start')
+        self.tap('addpanel')
+        self.tap('defaultname')
+        with patch('main.public_host'):
+            self.send('https://first.test/v1')
+        self.send('123:example')
+        self.assertEqual(self.app.states[1]['step'], 'panel_token')
+        self.assertIn('токен Telegram', self.bot.send_message.call_args.args[1])
+        self.app.provider.assert_not_called()
+        self.bot.delete_message.assert_called_with(1, 101)
+        self.send('/cancel')
+        self.assertNotIn(1, self.app.states)
+        self.connect()
+        self.send('Вот мой токен 123:example')
+        self.send('sk-' + 'X' * 24)
+        self.app.launch.assert_not_called()
+
+    def test_id_before_invitation_and_grant_workflow(self):
+        pid = self.connect()
+        self.user.id = 42
+        self.send('/id')
+        self.assertIn('42', self.bot.send_message.call_args.args[1])
+        self.assertIsNone(self.store.user(42))
+        self.user.id = 1
+        self.send('☰ Меню')
+        self.tap('admin')
+        self.assertEqual(self.options()['panels'], 'Провайдеры')
+        self.tap('friends')
+        self.assertEqual(self.options()['addfriend'], 'Добавить по ID')
+        self.tap('addfriend')
+        self.send('42')
+        self.tap('grant:42:7')
+        self.assertEqual(self.options()['shares:42'], 'Провайдеры пользователя')
+        self.user.id = 42
+        self.send('/start')
+        self.assertIn('checkaccess', self.options())
+        self.assertNotIn('admin', self.options())
+        self.user.id = 1
+        self.tap('shares:42')
+        self.tap(f'sharetoggle:42:{pid}:0')
+        self.user.id = 42
+        self.send('/start')
+        self.assertEqual(self.store.panel(42)['id'], pid)
+        self.assertIn('keyboard', json.loads(self.bot.send_message.call_args.kwargs['reply_markup'].to_json()))
+        self.send('/help')
+        self.assertIn('Мои чаты', self.options().values())
+        self.assertNotIn('addpanel', self.options())
+        self.tap('defaultname')
+        self.assertNotIn(42, self.app.states)
+
+    def test_api_diagnostic_has_navigation(self):
+        pid = self.connect()
+        self.app.provider = Mock()
+        self.app.provider.return_value.models.return_value = ['demo-chat']
+        self.send('☰ Меню')
+        self.tap(f'check:{pid}')
+        self.assertIn(f'panelcfg:{pid}', self.options())
+        self.assertIn('resume', self.options())
+        self.assertIn('/models', self.bot.edit_message_text.call_args.args[0])
+
     def test_shortcuts_and_in_place_menu(self):
         self.connect()
         self.send('/start')

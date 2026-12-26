@@ -21,6 +21,43 @@ class ChatRegressionTests(unittest.TestCase):
             AIChat.run(chat)
         chat.bot.infinity_polling.assert_called_once()
 
+    def test_config_error_offers_a_line_number_without_revealing_input(self):
+        from main import ConfigurationError
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / 'config.json'
+            with patch.dict(os.environ, {'AI_CHAT_CONFIG': str(config)}, clear=True):
+                with self.assertRaisesRegex(ConfigurationError, 'config.example.json'):
+                    configuration(interactive=False)
+                config.write_text('{\n"telegram_token":"private-value",\n}', encoding='utf-8')
+                with self.assertRaisesRegex(ConfigurationError, 'строка 3') as problem:
+                    configuration(interactive=False)
+                self.assertNotIn('private-value', str(problem.exception))
+
+    def test_offline_check_never_launches_the_bot_or_changes_the_database(self):
+        from main import ConfigurationError, main
+        with tempfile.TemporaryDirectory() as temporary:
+            data = Path(temporary)
+            config = data / 'config.json'
+            token = '100:' + 'X' * 30
+            config.write_text(json.dumps({'telegram_token': token, 'admin_ids': [42]}))
+            env = {'AI_CHAT_CONFIG': str(config), 'AI_CHAT_DATA_DIR': temporary}
+            with patch.dict(os.environ, env, clear=True), patch('sys.argv',['main.py','--check']), \
+                    patch('main.AIChat') as bot, patch('builtins.print') as output:
+                main()
+                self.assertNotIn(token, str(output.call_args_list))
+                self.assertFalse((data / 'bot.db').exists())
+                (data / 'bot.db').write_bytes(b'existing')
+                with self.assertRaisesRegex(ConfigurationError, 'secret.key'):
+                    main()
+                self.assertEqual((data / 'bot.db').read_bytes(), b'existing')
+                self.assertFalse((data / 'secret.key').exists())
+                bot.assert_not_called()
+
+    def test_provider_errors_explain_how_to_recover(self):
+        from main import api_error
+        for code, hint in ((401,'Ключ'), (403,'права'), (404,'адрес'), (429,'лимиты'), (500,'позже')):
+            self.assertIn(hint, api_error(code))
+
     def test_model_rates(self):
         rates = {}
         chat = SimpleNamespace(cfg={'prices': rates})

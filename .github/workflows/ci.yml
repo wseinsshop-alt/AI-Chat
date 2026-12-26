@@ -1,0 +1,30 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python 3.12 · Telegram, VPS, Pterodactyl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Check installer and Telegram flows
+        run: |
+          bash tests/installer.sh
+          python -m unittest -v
+      - name: Validate published ZIP and rebuild from source
+        run: |
+          python tests/check_package.py
+          python package_panel.py
