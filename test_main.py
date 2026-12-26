@@ -29,7 +29,11 @@ class ChatRegressionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ConfigurationError, 'config.example.json'):
                     configuration(interactive=False)
                 config.write_text('{\n"telegram_token":"private-value",\n}', encoding='utf-8')
-                with self.assertRaisesRegex(ConfigurationError, 'строка 3') as problem:
+                # Python 3.13 points at the trailing comma, 3.12 at the closing brace.
+                with self.assertRaises(json.JSONDecodeError) as parsed:
+                    json.loads(config.read_text(encoding='utf-8'))
+                expected = f'строка {parsed.exception.lineno}, столбец {parsed.exception.colno}'
+                with self.assertRaisesRegex(ConfigurationError, expected) as problem:
                     configuration(interactive=False)
                 self.assertNotIn('private-value', str(problem.exception))
 

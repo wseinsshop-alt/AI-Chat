@@ -172,6 +172,27 @@ class InterfaceTests(unittest.TestCase):
         self.tap('defaultname')
         self.assertNotIn(42, self.app.states)
 
+    def test_provider_rejection_and_success_follow_only_the_models_endpoint(self):
+        rejected = Mock(status_code=401)
+        accepted = Mock(status_code=200)
+        accepted.iter_content.return_value = [b'{"data":[{"id":"demo-chat"}]}']
+        self.send('/start')
+        self.tap('addpanel')
+        self.tap('defaultname')
+        with patch('main.public_host', return_value='192.0.2.1'), \
+                patch('main.requests.Session.request', side_effect=[rejected, accepted]) as http:
+            self.send('https://provider.test/v1/')
+            self.send('fake-rejected')
+            self.assertIn('HTTP 401', self.bot.send_message.call_args.args[1])
+            self.assertNotIn('fake-rejected', str(self.bot.method_calls))
+            self.assertFalse(self.store.available_panels(1))
+            self.send('fake-accepted')
+        self.assertEqual(self.store.chat(1)['model'], 'demo-chat')
+        self.assertEqual([call.args for call in http.call_args_list],
+                         [('GET', 'https://provider.test/v1/models')] * 2)
+        self.assertNotIn('fake-accepted', str(self.bot.method_calls))
+        self.assertNotIn('fake-accepted', self.store.panel(1)['token'])
+
     def test_api_diagnostic_has_navigation(self):
         pid = self.connect()
         self.app.provider = Mock()
