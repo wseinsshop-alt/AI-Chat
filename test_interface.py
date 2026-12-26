@@ -168,6 +168,28 @@ class InterfaceTests(unittest.TestCase):
         self.tap(f'answer:{first}')
         self.assertIn(f'saveformats:{first}', self.options())
 
+    def test_pins_and_private_message_search(self):
+        self.connect()
+        cid = self.store.chat(1)['id']
+        self.store.append(cid, [{'type': 'text', 'text': 'Байкал 50%'},
+                                {'type': 'image_url', 'image_url': {'url': 'hidden-payload'}}], 'Зима')
+        current = self.store.new_chat(1)['id']
+        self.app.chats(1)
+        self.tap(f'chatcfg:{cid}')
+        self.assertIn(f'pinchat:{cid}', self.options())
+        self.tap(f'pinchat:{cid}')
+        self.assertEqual(next(iter(self.options())), f'chat:{cid}')
+        self.assertEqual(self.store.user(1)['current_chat'], current)
+        self.assertEqual(self.store.find_chats(1, 'байКАЛ 50%')[0]['id'], cid)
+        self.assertFalse(self.store.find_chats(1, 'hidden-payload'))
+        self.assertFalse(self.store.find_chats(1, 'image_url'))
+        self.tap(f'unpinchat:{cid}')
+        self.assertFalse(self.store.find_chats(1, 'зима')[0]['pinned'])
+        self.store.write("UPDATE chats SET owner=2 WHERE id=?", (cid,))
+        self.assertFalse(self.store.find_chats(1, 'зима'))
+        self.tap(f'pinchat:{cid}')
+        self.assertFalse(self.store.one('SELECT pinned FROM chats WHERE id=?', (cid,))['pinned'])
+
     def test_stale_menu_does_not_change_active_chat(self):
         self.connect()
         old = self.store.chat(1)['id']

@@ -187,7 +187,7 @@ CREATE TABLE IF NOT EXISTS panels(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INT
  name TEXT NOT NULL,url TEXT NOT NULL,token TEXT NOT NULL,model TEXT DEFAULT '',stream INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL,
  panel INTEGER NOT NULL REFERENCES panels(id) ON DELETE CASCADE,title TEXT NOT NULL,
- model TEXT DEFAULT '',updated REAL NOT NULL);
+ model TEXT DEFAULT '',updated REAL NOT NULL,pinned INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,
  chat INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,role TEXT NOT NULL,content TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS favorites(owner INTEGER,panel INTEGER REFERENCES panels(id) ON DELETE CASCADE,
@@ -233,6 +233,7 @@ class Store:
                 c.execute('ALTER TABLE invites ADD COLUMN days INTEGER NOT NULL DEFAULT 0')
             # Upgrade the previous tg-ai-cabinet schema without replacing its tables.
             for table, field_name, definition in (
+                ('chats', 'pinned', 'INTEGER DEFAULT 0'),
                 ('users', 'current_chat', 'INTEGER'), ('users', 'daily_tokens', 'INTEGER'),
                 ('users', 'daily_usd', 'REAL'), ('panels', 'stream', 'INTEGER DEFAULT 1')):
                 if field_name not in [r['name'] for r in c.execute('PRAGMA table_info(' + table + ')')]:
@@ -346,6 +347,29 @@ class Store:
                          (uid, p['id'], 'Новый чат', self.preferred_model(uid, p), now()))
         self.write('UPDATE users SET current_chat=? WHERE id=?', (cid, uid))
         return self.one('SELECT * FROM chats WHERE id=?', (cid,))
+
+    def find_chats(self, uid, query=''):
+        panels = {p['id'] for p in self.available_panels(uid)}
+        if not panels:
+            return []
+        needle = query.casefold()
+
+        def matches(raw):
+            try:
+                return needle in message_text(json.loads(raw)).casefold()
+            except (TypeError, ValueError):
+                return False
+
+        sql = """SELECT id, title, COALESCE(pinned,0) AS pinned FROM chats
+                 WHERE owner=? AND visible(panel)"""
+        if needle:
+            sql += """ AND (title_matches(title) OR EXISTS (
+                        SELECT 1 FROM messages WHERE chat=chats.id AND message_matches(content)))"""
+        with self.db() as c:
+            c.create_function('visible', 1, panels.__contains__)
+            c.create_function('title_matches', 1, lambda title: needle in title.casefold())
+            c.create_function('message_matches', 1, matches)
+            return [dict(row) for row in c.execute(sql + ' ORDER BY pinned DESC, updated DESC, id DESC', (uid,))]
 
     def history(self, chat_id, limit=20):
         rows = self.rows('SELECT * FROM (SELECT * FROM messages WHERE chat=? ORDER BY id DESC LIMIT ?) ORDER BY id', (chat_id, limit))
@@ -534,6 +558,16 @@ class Provider:
         return result
 
 
+
+
+def message_text(content):
+    """Only show and search visible text, never encoded images or URLs in attachments."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ''
+    return '\n'.join(part['text'] for part in content if isinstance(part, dict)
+                     and part.get('type') == 'text' and isinstance(part.get('text'), str))
 
 
 def readable_name(value):
@@ -1181,7 +1215,8 @@ class AIChat:
         return board
 
     def main_keys(self, uid):
-        rows = [[btn('Создать файл', 'formats'), btn('Нарисовать', 'imageprompt')],
+        rows = [[btn('💬 Чаты', 'chats'), btn('🧠 Модели', 'models')],
+                [btn('Создать файл', 'formats'), btn('Нарисовать', 'imageprompt')],
                 [btn('Избранное', 'models:favorites'), btn('Расход за день', 'usage')],
                 [btn('Настройки', 'settings'), btn('Помощь', 'help')]]
         current = self.store.user(uid)['current_chat']
@@ -1298,7 +1333,7 @@ class AIChat:
         history = self.store.history(chat['id'], 2)
         text = self.compact_label(self.model_label(model), 60) + '  ·  ' + panel['name']
         if history:
-            last = readable_name(history[-1]['content'])
+            last = readable_name(message_text(history[-1]['content'])) or '[Вложение]'
             text += '\n\nПоследний ответ\n' + (last[:240] + '…' if len(last) > 240 else last)
         else:
             text += '\n\nО чём поговорим? Напиши первое сообщение.'
@@ -1432,9 +1467,7 @@ class AIChat:
         self.card(uid, title, body, keyboard(*rows))
 
     def chats(self, uid, page=0, query=''):
-        panels = {p['id'] for p in self.store.available_panels(uid)}
-        chats = self.store.rows('SELECT id,panel,title FROM chats WHERE owner=? ORDER BY updated DESC,id DESC', (uid,))
-        chats = [c for c in chats if c['panel'] in panels and query.casefold() in c['title'].casefold()]
+        chats = self.store.find_chats(uid, query)
         self.chat_search[uid] = query
         pages = max(1, math.ceil(len(chats) / 6))
         page = max(0, min(page, pages-1))
@@ -1442,6 +1475,8 @@ class AIChat:
         rows = []
         for c in chats[page*6:page*6+6]:
             title = self.compact_label(c['title'], 36) or 'Новый чат'
+            if c['pinned']:
+                title = '📌 ' + title
             selected = active == c['id']
             rows.append([btn(('✓ ' if selected else '') + title, f"chat:{c['id']}", 'success' if selected else None),
                          btn('•••', f"chatcfg:{c['id']}")])
@@ -1450,9 +1485,12 @@ class AIChat:
                   btn('Все чаты', 'chats') if query else btn('Поиск', 'searchchat')],
                  [btn('‹ Меню', 'home'), btn('Настройки', 'settings')]]
         title = 'Мои чаты' + (f'   {page+1}/{pages}' if pages > 1 else '')
-        body = 'Название открывает диалог. Кнопка ••• — история, переименование и удаление.'
+        body = 'Нажмите на название, чтобы продолжить. Через ••• можно закрепить чат, скачать историю или изменить название.'
         if query:
             body = f'Поиск «{query}» · найдено {len(chats)}'
+            if not chats:
+                body += '\nПопробуйте другое слово из названия или переписки.'
+                rows.insert(0, [btn('Изменить запрос', 'searchchat')])
         elif not chats:
             body = 'Напиши первое сообщение, чтобы начать диалог.'
         self.card(uid, title, body, keyboard(*rows))
@@ -2466,16 +2504,22 @@ class AIChat:
                                self.chat_search.get(uid, '') if action == 'chatpage' else '')
                 elif action == 'searchchat':
                     self.states[uid] = {'step': 'searchchat'}
-                    self.tell(uid, 'Введи часть названия чата.')
-                elif action in ('chat', 'chatcfg', 'renamechat', 'delchat', 'yeschat', 'history'):
+                    self.tell(uid, 'Введите слово из названия или переписки. Регистр не важен.')
+                elif action in ('chat', 'chatcfg', 'pinchat', 'unpinchat', 'renamechat', 'delchat', 'yeschat', 'history'):
                     cid = int(parts[1])
                     chat = self.owned_chat(uid, cid)
                     if action == 'chat':
                         self.store.write('UPDATE users SET active=?,current_chat=? WHERE id=?', (chat['panel'], cid, uid))
                         self.resume(uid)
+                    elif action in ('pinchat', 'unpinchat'):
+                        self.store.write('UPDATE chats SET pinned=? WHERE id=? AND owner=?',
+                                         (int(action == 'pinchat'), cid, uid))
+                        self.chats(uid, query=self.chat_search.get(uid, ''))
                     elif action == 'chatcfg':
                         self.card(uid, chat['title'], self.model_label(chat['model']), keyboard(
                             [btn('💬 Открыть', f'chat:{cid}'),btn('📜 История', f'history:{cid}')],
+                            [btn('Открепить', f'unpinchat:{cid}') if chat['pinned']
+                             else btn('📌 Закрепить', f'pinchat:{cid}')],
                             [btn('Переименовать',f'renamechat:{cid}'),btn('Ответ в файл',f'saveformats:{cid}')],
                             [btn('🗑 Удалить', f'delchat:{cid}', 'danger'), btn('‹ Чаты', 'chats')]))
                     elif action == 'renamechat':
