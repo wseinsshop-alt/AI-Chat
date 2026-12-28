@@ -311,6 +311,114 @@ class InterfaceTests(unittest.TestCase):
         self.tap(f'pinchat:{cid}')
         self.assertFalse(self.store.one('SELECT pinned FROM chats WHERE id=?', (cid,))['pinned'])
 
+    def test_reader_search_preserves_active_chat_and_never_uses_model(self):
+        self.connect()
+        target = self.store.chat(1)['id']
+        self.store.append(target, 'Первый вопрос', 'Ответ с <БАЙКАЛ> & 90%_')
+        for n in range(7):
+            self.store.append(target, f'Вопрос {n}', f'Ответ {n}')
+        current = self.store.new_chat(1)['id']
+        self.app.launch = Mock()
+        self.send('💬 Чаты')
+        self.tap(f'chatcfg:{target}')
+        self.assertIn(f'reader:{target}', self.options())
+        self.tap(f'reader:{target}')
+        self.assertIn(f'readpage:{target}:1', self.options())
+        self.tap(f'readpage:{target}:1')
+        self.assertIn(f'readpage:{target}:0', self.options())
+        self.assertIn(f'readpage:{target}:2', self.options())
+        self.tap(f'findmsg:{target}')
+        self.send('байКАЛ> & 90%_')
+        results = [key for key in self.options() if key.startswith('msg:')]
+        self.assertEqual(len(results), 1)
+        self.tap(results[0])
+        self.assertIn('&lt;БАЙКАЛ&gt; &amp; 90%_', self.bot.edit_message_text.call_args.args[0])
+        self.tap(next(key for key in self.options() if key.startswith('msgtxt:')))
+        doc = self.bot.send_document.call_args.args[1]
+        self.assertEqual(doc.getvalue().decode(), 'Ответ с <БАЙКАЛ> & 90%_')
+        self.tap(f'readpage:{target}:0')
+        self.assertIn('найдено 1', self.bot.edit_message_text.call_args.args[0])
+        self.tap(f'reader:{target}')
+        self.assertIn(f'readpage:{target}:1', self.options())
+        self.assertEqual(self.store.user(1)['current_chat'], current)
+        self.app.launch.assert_not_called()
+
+    def test_reader_redacts_attachments_and_exports_large_transcripts_in_order(self):
+        self.connect()
+        cid = self.store.chat(1)['id']
+        self.store.append(cid, [{'type': 'image_url', 'image_url': {'url': 'private-payload'}},
+                                {'type': 'text', 'text': 'Заголовок'},
+                                {'type': 'text', 'text': 'Описание'}], 'Я' * 80000)
+        self.store.append(cid, [], 'Б' * 65000)
+        self.app.chats(1)
+        self.tap(f'findmsg:{cid}')
+        self.send('private-payload')
+        self.assertFalse(any(key.startswith('msg:') for key in self.options()))
+        self.tap(f'history:{cid}')
+        data = self.bot.send_document.call_args.args[1].getvalue().decode()
+        self.assertIn('Заголовок\nОписание', data)
+        self.assertLess(data.index('Заголовок'), data.index('Я' * 20))
+        self.assertTrue(data.endswith('Б' * 65000))
+        self.assertNotIn('private-payload', data)
+
+    def test_reader_rechecks_message_owner_chat_and_revoked_access(self):
+        panel = self.connect()
+        first = self.store.chat(1)['id']
+        self.store.append(first, 'A', 'private answer')
+        mid = self.store.one('SELECT MAX(id) AS mid FROM messages')['mid']
+        second = self.store.new_chat(1)['id']
+        self.app.chats(1)
+        self.tap(f'msgtxt:{second}:{mid}')
+        self.store.write('UPDATE chats SET owner=22 WHERE id=?', (first,))
+        self.tap(f'msgtxt:{first}:{mid}')
+        self.tap(f'reader:{first}')
+        self.store.write('UPDATE chats SET owner=1 WHERE id=?', (first,))
+        self.store.write('UPDATE panels SET owner=22 WHERE id=?', (panel,))
+        self.tap(f'msg:{first}:{mid}:0:0')
+        self.tap(f'msgtxt:{first}:{mid}')
+        self.bot.send_document.assert_not_called()
+        self.assertNotIn('private answer', str(self.bot.method_calls))
+
+    def test_reading_pages_keep_html_and_unicode_without_truncation(self):
+        from main import reading_pages
+        import html
+
+        original = '👩‍💻 & <1> "😀"\n' * 530 + 'д' * 4600
+        parts = list(reading_pages(original))
+        self.assertEqual(''.join(parts), original)
+        self.assertTrue(all(0 < len(html.escape(p).encode('utf-16-le')) <= 6900 for p in parts))
+        self.connect()
+        cid = self.store.chat(1)['id']
+        self.store.append(cid, 'Вопрос', original)
+        self.send('☰ Меню')
+        self.tap(f'reader:{cid}')
+        self.tap(next(key for key in self.options() if key.startswith('msg:')))
+        for page, part in enumerate(parts):
+            text = self.bot.edit_message_text.call_args.args[0]
+            self.assertEqual(html.unescape(text.split('\n\n', 1)[1]), part)
+            self.assertLessEqual(len(text.encode('utf-16-le')), 8000)
+            if page < len(parts) - 1:
+                self.tap(next(k for k, label in self.options().items() if label == 'Далее ›'))
+
+    def test_reader_empty_search_cancel_stale_and_trimmed_message(self):
+        self.connect()
+        cid = self.store.chat(1)['id']
+        self.send('☰ Меню')
+        self.tap(f'reader:{cid}')
+        self.assertIn('пока нет', self.bot.edit_message_text.call_args.args[0])
+        self.store.append(cid, 'one', 'two')
+        self.tap(f'findmsg:{cid}')
+        self.send('x' * 101)
+        self.assertEqual(self.app.states[1]['step'], 'findmsg')
+        self.tap(f'readpage:{cid}:0')
+        self.assertNotIn(1, self.app.states)
+        key = next(k for k in self.options() if k.startswith('msg:'))
+        self.store.write('DELETE FROM messages WHERE chat=?', (cid,))
+        self.tap(key)
+        self.assertIn('недоступно', self.bot.send_message.call_args.args[1])
+        self.tap(f'msg:{cid}:1:0:1', 42)
+        self.assertIn('старое меню', self.bot.send_message.call_args.args[1])
+
     def test_stale_menu_does_not_change_active_chat(self):
         self.connect()
         old = self.store.chat(1)['id']
