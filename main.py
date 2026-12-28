@@ -405,6 +405,28 @@ class Store:
         rows = self.rows('SELECT * FROM (SELECT * FROM messages WHERE chat=? ORDER BY id DESC LIMIT ?) ORDER BY id', (chat_id, limit))
         return [{'role': r['role'], 'content': json.loads(r['content'])} for r in rows]
 
+    def transcript(self, uid, cid, *, mid=None, query='', offset=0, limit=100, oldest_first=False):
+        # Fetch one row at a time. Never retain the encoded image parts in the reader.
+        sql = '''SELECT m.id,m.role,m.content FROM messages m JOIN chats c ON c.id=m.chat
+                 WHERE c.owner=? AND m.chat=?'''
+        params = [uid, cid]
+        if mid is not None:
+            sql += ' AND m.id=?'
+            params.append(mid)
+        sql += ' ORDER BY m.id DESC LIMIT ? OFFSET ?'
+        params.extend([limit, offset])
+        if oldest_first:
+            sql = 'SELECT * FROM (' + sql + ') ORDER BY id'
+        needle = query.casefold()
+        with self.db() as c:
+            for row in c.execute(sql, params):
+                try:
+                    visible = message_text(json.loads(row['content']))
+                except (TypeError, ValueError):
+                    visible = ''
+                if not needle or needle in visible.casefold():
+                    yield row['id'], 'Вы' if row['role'] == 'user' else 'ИИ', visible or '[Вложение без текста]'
+
     def append(self, cid, content, answer):
         with self.db() as c:
             for role, text in (('user', content), ('assistant', answer)):
@@ -616,6 +638,22 @@ def message_text(content):
         return ''
     return '\n'.join(part['text'] for part in content if isinstance(part, dict)
                      and part.get('type') == 'text' and isinstance(part.get('text'), str))
+
+
+def reading_pages(text):
+    """Keep the original text, including newlines, within the escaped card budget."""
+    start = size = boundary = 0
+    for i, char in enumerate(text):
+        width = len(html.escape(char)) + (ord(char) > 0xffff)
+        if size + width > 3450:
+            stop = boundary if boundary > start + (i-start)//2 else i
+            yield text[start:stop]
+            start = stop
+            size = len(html.escape(text[stop:i]).encode('utf-16-le')) // 2
+        if char in '\n ':
+            boundary = i + 1
+        size += width
+    yield text[start:]
 
 
 def readable_name(value):
@@ -1138,6 +1176,7 @@ class AIChat:
         self.admins = set(map(int, config['admin_ids']))
         self.store.admin_ids = self.admins
         self.chat_search = {}
+        self.reader_search = {}
         self.legacy_labels = {}
         self.catalog_cache = {}
         self.states = {}
@@ -1262,14 +1301,14 @@ class AIChat:
         board.add(*(types.KeyboardButton(label) for label in SHORTCUTS))
         return board
 
-    def main_keys(self, uid):
+    def main_keys(self, uid, current, count):
         rows = [[btn('💬 Чаты', 'chats'), btn('🧠 Модели', 'models')],
-                [btn('Создать файл', 'formats'), btn('Нарисовать', 'imageprompt')],
-                [btn('Избранное', 'models:favorites'), btn('Расход за день', 'usage')],
+                [btn('📄 Создать файл', 'formats'), btn('🎨 Нарисовать', 'imageprompt')],
+                [btn('☆ Избранное', 'models:favorites'), btn('Расход за день', 'usage')],
                 [btn('Настройки', 'settings'), btn('Помощь', 'help')]]
-        current = self.store.user(uid)['current_chat']
-        if current and self.store.one('SELECT 1 FROM messages WHERE chat=? LIMIT 1', (current,)):
-            rows.insert(0, [btn('Последний ответ', f'answer:{current}', 'primary')])
+        if count:
+            rows.insert(0, [btn('Последний ответ', f'answer:{current}', 'primary'),
+                            btn('Переписка', f'reader:{current}')])
         if uid in self.admins:
             rows.append([btn('Управление ботом', 'admin')])
         return keyboard(*rows)
@@ -1363,7 +1402,7 @@ class AIChat:
         if not model:
             return self.models(uid)
         label = self.model_label(model)
-        body = f"Модель · {self.compact_label(label, 60)}\nПровайдер · {panel['name']}"
+        body = f"Модель · {self.compact_label(label, 60)}\nПровайдер · {self.compact_label(panel['name'], 55)}"
         if connected:
             body = '✓ Список моделей получен. Модель выбрана автоматически.\n\n' + body
         if start:
@@ -1377,7 +1416,9 @@ class AIChat:
             self.bot.send_message(uid, f'<b>{title}</b>\n{html.escape(body)}',
                                   parse_mode='HTML', reply_markup=self.bottom(uid))
             return
-        self.card(uid, readable_name(chat['title']) or 'Новый чат', body, self.main_keys(uid))
+        count = self.store.one('SELECT count(*) AS n FROM messages WHERE chat=?', (chat['id'],))['n']
+        body += f'\nСохранено сообщений · {count}' if count else '\n\nНачните с вопроса или прикрепите документ.'
+        self.card(uid, readable_name(chat['title']) or 'Новый чат', body, self.main_keys(uid, chat['id'], count))
 
     def resume(self, uid):
         if uid not in self.admins and not self.store.has_subscription(uid):
@@ -1396,9 +1437,11 @@ class AIChat:
             text += '\n\nПоследний ответ\n' + (last[:240] + '…' if len(last) > 240 else last)
         else:
             text += '\n\nНапишите вопрос в поле сообщения.'
-        self.card(uid, chat['title'], text, keyboard(
-            [btn('Сменить модель', 'models'), btn('О чате', f"chatcfg:{chat['id']}")],
-            [btn('‹ Чаты', 'chats'), btn('Меню', 'home')]))
+        rows = [[btn('Сменить модель', 'models'), btn('О чате', f"chatcfg:{chat['id']}")],
+                [btn('‹ Чаты', 'chats'), btn('Меню', 'home')]]
+        if history:
+            rows.insert(0, [btn('Читать переписку', f"reader:{chat['id']}", 'primary')])
+        self.card(uid, chat['title'], text, keyboard(*rows))
 
     def help_menu(self, uid):
         if uid not in self.admins and not self.store.has_subscription(uid):
@@ -1411,6 +1454,7 @@ class AIChat:
             'Напишите вопрос обычным сообщением или прикрепите документ с заданием. '
             'Например, «Выпиши из файла даты и составь таблицу».\n\n'
             '✚ Новый чат — начать другую тему.\n💬 Чаты — найти переписку и закрепить её через •••.\n'
+            'В переписке можно найти старый ответ и скачать его без нового запроса.\n'
             '🧠 Модели — сменить модель с сохранением контекста.\n☰ Меню — файлы, изображения и настройки.\n\n'
             '/start — вернуть кнопки    /id — узнать свой ID\n/cancel — выйти из текущего шага.',
             keyboard([btn('Мои чаты', 'chats'), btn('Сменить модель', 'models')],
@@ -1639,7 +1683,9 @@ class AIChat:
                   btn('Все чаты', 'chats') if query else btn('Поиск', 'searchchat')],
                  [btn('‹ Меню', 'home'), btn('Настройки', 'settings')]]
         title = 'Мои чаты' + (f'   {page+1}/{pages}' if pages > 1 else '')
-        body = 'Нажмите на название, чтобы продолжить. Через ••• можно закрепить чат, скачать историю или изменить название.'
+        pinned = sum(bool(c['pinned']) for c in chats)
+        body = (f'Всего · {len(chats)}    Закреплено · {pinned}\n\n'
+                'Нажмите название, чтобы продолжить, или •••, чтобы почитать переписку без смены чата.')
         if query:
             body = f'Поиск «{query}» · найдено {len(chats)}'
             if not chats:
@@ -1648,6 +1694,84 @@ class AIChat:
         elif not chats:
             body = 'Напишите первое сообщение, чтобы начать диалог.'
         self.card(uid, title, body, keyboard(*rows))
+
+    @staticmethod
+    def reader_label(text, query=''):
+        label = readable_name(text)
+        pos = label.casefold().find(readable_name(query).casefold()) if query else 0
+        start = max(0, pos - 10) if pos > 24 else 0
+        return ('…' if start else '') + label[start:start+38] + ('…' if len(label) > start+38 else '')
+
+    def reader(self, uid, cid, page=0, query=None):
+        chat = self.owned_chat(uid, cid)
+        if query is not None:
+            self.reader_search[uid] = (cid, query)
+        saved_chat, saved_query = self.reader_search.get(uid, (None, ''))
+        query = saved_query if saved_chat == cid else ''
+        size = 6
+        if query:
+            # Search at most the 100 retained messages and keep only short previews.
+            matches = [(mid, author, self.reader_label(text, query))
+                       for mid, author, text in self.store.transcript(uid, cid, query=query)]
+            count = len(matches)
+        else:
+            count = min(100, self.store.one('SELECT COUNT(*) AS n FROM messages WHERE chat=?', (cid,))['n'])
+        pages = max(1, math.ceil(count / size))
+        page = min(max(0, page), pages - 1)
+        offset = page * size
+        if query:
+            items = matches[offset:offset+size]
+        else:
+            items = [(mid, author, self.reader_label(text))
+                     for mid, author, text in self.store.transcript(
+                         uid, cid, offset=offset, limit=min(size, count-offset))]
+        title = 'Переписка · ' + self.compact_label(chat['title'], 45)
+        body = f'Поиск «{query}» · найдено {count}' if query else f'Сообщений · {count}'
+        if items:
+            body += f'   /   Страница {page + 1} из {pages}\n\nСначала новые. Нажмите на строку, чтобы прочитать целиком.'
+        else:
+            body += '\n\nПопробуйте другое слово.' if query else '\n\nВ этом чате пока нет сообщений.'
+        rows = [[btn(f'{author}  ·  {label}', f'msg:{cid}:{mid}:{page}:0')]
+                for mid, author, label in items]
+        rows += self.page_nav(page, pages, f'readpage:{cid}')
+        if items or query:
+            rows.append([btn('Найти в чате', f'findmsg:{cid}', 'primary'),
+                         btn('Все сообщения', f'reader:{cid}') if query else btn('Скачать TXT', f'history:{cid}')])
+        rows.append([btn('‹ О чате', f'chatcfg:{cid}'), btn('Продолжить чат', f'chat:{cid}')])
+        self.card(uid, title, body, keyboard(*rows))
+
+    def read_message(self, uid, cid, mid, back, page, download=False):
+        self.owned_chat(uid, cid)
+        record = next(self.store.transcript(uid, cid, mid=mid), None)
+        if not record:
+            raise ValueError('Сообщение уже недоступно. Откройте переписку заново.')
+        _, author, text = record
+        if download:
+            return self.send_transcript(uid, [text], 'message.txt')
+        parts = list(reading_pages(text))
+        page = min(max(0, page), len(parts) - 1)
+        title = ('Ваше сообщение' if author == 'Вы' else 'Ответ ИИ')
+        if len(parts) > 1:
+            title += f'   /   {page + 1} из {len(parts)}'
+        rows = self.page_nav(page, len(parts), f'msg:{cid}:{mid}:{back}')
+        rows.append([btn('‹ Переписка', f'readpage:{cid}:{back}'), btn('Скачать TXT', f'msgtxt:{cid}:{mid}')])
+        self.card(uid, title, parts[page], keyboard(*rows))
+
+    def send_transcript(self, uid, entries, filename):
+        # Plain text exports can exceed the conversion limit for generated documents.
+        file = io.BytesIO()
+        for entry in entries:
+            if file.tell():
+                file.write(b'\n\n')
+            encoded = entry.encode('utf-8')
+            if file.tell() + len(encoded) > 45 * 1024 * 1024:
+                raise ValueError('Переписка слишком большая. Скачайте нужные сообщения отдельно.')
+            file.write(encoded)
+        if not file.tell():
+            file.write('Пустой чат'.encode())
+        file.seek(0)
+        file.name = filename
+        self.bot.send_document(uid, file)
 
     def owned_chat(self, uid, cid):
         chat = self.store.one('SELECT * FROM chats WHERE id=? AND owner=?', (cid, uid))
@@ -2687,6 +2811,25 @@ class AIChat:
                 elif action == 'searchchat':
                     self.states[uid] = {'step': 'searchchat'}
                     self.tell(uid, 'Введите слово из названия или переписки. Регистр не важен.')
+                elif action in ('reader', 'readpage', 'findmsg', 'msg', 'msgtxt'):
+                    expected = {'reader': 2, 'readpage': 3, 'findmsg': 2, 'msg': 5, 'msgtxt': 3}
+                    if len(parts) != expected[action] or not all(
+                            re.fullmatch(r'[0-9]{1,19}', v) and int(v) < 2**63 for v in parts[1:]):
+                        raise ValueError('Откройте переписку заново.')
+                    cid = int(parts[1])
+                    if action == 'reader':
+                        self.reader(uid, cid, query='')
+                    elif action == 'readpage':
+                        self.reader(uid, cid, int(parts[2]))
+                    elif action == 'findmsg':
+                        self.owned_chat(uid, cid)
+                        self.states[uid] = {'step': 'findmsg', 'chat': cid}
+                        self.card(uid, 'Поиск в переписке', 'Напишите слово или фразу. Поиск работает без обращения к модели.',
+                                  keyboard([btn('Отмена', f'readpage:{cid}:0')]))
+                    elif action == 'msg':
+                        self.read_message(uid, cid, int(parts[2]), int(parts[3]), int(parts[4]))
+                    else:
+                        self.read_message(uid, cid, int(parts[2]), 0, 0, download=True)
                 elif action in ('chat', 'chatcfg', 'pinchat', 'unpinchat', 'renamechat', 'delchat', 'yeschat', 'history'):
                     cid = int(parts[1])
                     chat = self.owned_chat(uid, cid)
@@ -2698,8 +2841,11 @@ class AIChat:
                                          (int(action == 'pinchat'), cid, uid))
                         self.chats(uid, query=self.chat_search.get(uid, ''))
                     elif action == 'chatcfg':
-                        self.card(uid, chat['title'], self.model_label(chat['model']), keyboard(
-                            [btn('💬 Открыть', f'chat:{cid}'),btn('📜 История', f'history:{cid}')],
+                        total = self.store.one('SELECT COUNT(*) AS n FROM messages WHERE chat=?', (cid,))['n']
+                        summary = f"Модель · {self.model_label(chat['model'])}\nСохранено сообщений · {total}"
+                        self.card(uid, chat['title'], summary, keyboard(
+                            [btn('Продолжить чат', f'chat:{cid}', 'primary'), btn('Переписка', f'reader:{cid}')],
+                            [btn('Найти в чате', f'findmsg:{cid}'), btn('Скачать TXT', f'history:{cid}')],
                             [btn('Открепить', f'unpinchat:{cid}') if chat['pinned']
                              else btn('📌 Закрепить', f'pinchat:{cid}')],
                             [btn('Переименовать',f'renamechat:{cid}'),btn('Ответ в файл',f'saveformats:{cid}')],
@@ -2719,9 +2865,8 @@ class AIChat:
                         self.store.write('UPDATE users SET current_chat=NULL WHERE id=? AND current_chat=?', (uid, cid))
                         self.chats(uid)
                     else:
-                        history = self.store.history(cid, 100)
-                        text = '\n\n'.join(m['role'].upper() + '\n' + (m['content'] if isinstance(m['content'], str) else '[Изображение]\n' + m['content'][0].get('text', '')) for m in history)
-                        self.bot.send_document(uid, create_document(text or 'Пустой чат', 'txt'))
+                        records = self.store.transcript(uid, cid, oldest_first=True)
+                        self.send_transcript(uid, (author + '\n' + text for _, author, text in records), 'history.txt')
                 elif action == 'newchat':
                     if not self.prepare_panel(uid):
                         self.home(uid)
@@ -2896,6 +3041,7 @@ class AIChat:
                         self.states.clear()
                         self.cache.clear()
                         self.chat_search.clear()
+                        self.reader_search.clear()
                         self.legacy_labels.clear()
                         self.menu_ids.clear()
                     self.tell(uid, 'База очищена. Создана зашифрованная копия в каталоге backups. /start — начать настройку заново.')
@@ -2910,6 +3056,7 @@ class AIChat:
                         self.states.clear()
                         self.cache.clear()
                         self.chat_search.clear()
+                        self.reader_search.clear()
                         self.legacy_labels.clear()
                         self.menu_ids.clear()
                     self.tell(uid, 'База восстановлена. /start — открыть чат.')
@@ -3075,6 +3222,11 @@ class AIChat:
             self.states.pop(uid, None)
             self.cache.pop(uid, None)
             self.panel_settings(uid, panel['id'])
+        elif step == 'findmsg':
+            if not text.strip() or len(text.strip()) > 100:
+                raise ValueError('Введите от 1 до 100 символов для поиска.')
+            self.states.pop(uid, None)
+            self.reader(uid, state['chat'], query=text.strip())
         elif step == 'searchchat':
             self.states.pop(uid, None)
             self.chats(uid, query=text.strip()[:100])
